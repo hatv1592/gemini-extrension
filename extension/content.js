@@ -2,7 +2,7 @@
 // Phạm vi: PING_GEMINI_TAB / HEALTH_CHECK / START_QUEUE / STOP_QUEUE, health check trước khi chạy,
 // vòng lặp tuần tự (New Chat, điền prompt, gửi, theo dõi DOM, tải ảnh 4 bậc, delay, retry/backoff),
 // Stop < 1s, single-writer qua một chuỗi ghi tuần tự duy nhất, logs tối đa 500.
-// Chưa làm (phase sau): khôi phục sau reload, stale lock, seenImageSignatures (P4c); popup (P5).
+// P4c: khôi phục sau reload, stale lock, heartbeat, seenImageSignatures. Chưa làm: popup (P5).
 (function () {
   'use strict';
 
@@ -12,6 +12,8 @@
   const NO_IMAGE_GRACE_MS = 800;
   const SOFT_ERROR_MS = 2000; // câu báo lỗi trong model-response phải đứng yên chừng này nếu chưa có footer
   const STALE_OWNER_MS = 180000;
+  const HEARTBEAT_MS = 30000;
+  const RESTORE_WAIT_MS = 10000; // chờ trang vừa nạp có đủ selector / vẽ lại hội thoại
   const NEW_CHAT_SETTLE_MS = 250;
   const NEW_CHAT_TIMEOUT_MS = 5000;
   const SEND_READY_TIMEOUT_MS = 5000;
@@ -43,6 +45,8 @@
   let fetchAbort = null;
   let tokenSeq = 0;
   const resultWaiters = new Map(); // token ticket -> resolve(DOWNLOAD_RESULT)
+  const seenImageSignatures = new Set(); // ảnh đã lưu trong cuộc hội thoại hiện tại
+  let booting = null; // { start, stop } trong lúc đang kiểm tra khôi phục sau khi nạp trang
 
   // ---------- Tiện ích chung ----------
   function errText(err) {
@@ -158,6 +162,7 @@
         settings: normSettings(data.settings)
       };
       const out = mutate(state) || {};
+      if (out.skip) return null; // không ghi gì
       const nextQueue = Array.isArray(out.queue) ? out.queue : state.queue;
       const nextRuntime = out.runtime && typeof out.runtime === 'object' ? out.runtime : state.runtime;
       nextRuntime.stats = computeStats(nextQueue);
@@ -226,6 +231,7 @@
 
   // ---------- Dừng (< 1s) ----------
   function requestStop(reason) {
+    if (booting) { booting.stop = true; booting.start = false; return; } // boot() xử lý sau khi biết tab có sở hữu không
     if (!loopActive || isAborted) return;
     isAborted = true;
     stopReason = reason || 'E_USER_STOPPED';
@@ -373,7 +379,12 @@
     for (let i = 3; i < data.length; i += 4) if (data[i] !== 0) return { ok: true };
     return { ok: false };
   }
-  function detectCssBackground(last) {
+  // ---------- Chữ ký ảnh đã lưu ----------
+  function srcSignature(src) { return String(src || '').split('#')[0]; }
+  function sizeSignature(visual, blob) {
+    return blob && blob.size && visual.width && visual.height ? visual.width + 'x' + visual.height + ':' + blob.size : null;
+  }
+  function detectCssBackground(last, isSeen) {
     let els = [];
     try { els = Array.from(last.querySelectorAll('*')); } catch (e) { els = []; }
     for (const el of els) {
@@ -389,6 +400,7 @@
       const m = bg.match(/url\(["']?([^"')]+)["']?\)/i);
       if (!m) continue;
       const u = m[1];
+      if (isSeen(u, el)) continue;
       if (/^blob:/i.test(u) || isGoogleUserContentUrl(u)) return { type: 'css-bg', el: el, src: u };
     }
     return null;
@@ -416,8 +428,14 @@
     return false;
   }
   // detectVisualAsset: ưu tiên img > canvas > css-bg > native-download-only; chỉ trong model-response mới.
-  function detectVisualAsset(last) {
+  function detectVisualAsset(last, ignored) {
     if (!last || !S) return null;
+    let skipped = false; // có ảnh cũ trong lượt này: không được tải "mù" qua nút Download gốc
+    const isSeen = function (src, el) {
+      const hit = (!!src && (seenImageSignatures.has(srcSignature(src)) || ignored.has(srcSignature(src)))) || ignored.has(el);
+      if (hit) skipped = true;
+      return hit;
+    };
     const imgSeen = new Set();
     const imgList = [];
     const preferred = ['generated-image single-image img.image.loaded', 'generated-image single-image img.image'];
@@ -429,20 +447,22 @@
       if (!imgIsValid(im)) continue;
       const src = typeof im.currentSrc === 'string' && im.currentSrc ? im.currentSrc
         : (typeof im.getAttribute === 'function' ? (im.getAttribute('src') || '') : '');
+      if (isSeen(src, im)) continue;
       if (/^blob:/i.test(src) || /^data:image\//i.test(src) || isGoogleUserContentUrl(src)) {
         return { type: 'img', el: im, src: src, width: im.naturalWidth, height: im.naturalHeight };
       }
     }
     let taintedCanvas = null;
     for (const cv of S.queryAllDeep('canvas', last)) {
+      if (isSeen('', cv)) continue;
       const st = canvasState(cv);
       if (st.ok) return { type: 'canvas', el: cv, width: cv.width, height: cv.height };
       if (st.tainted && !taintedCanvas) taintedCanvas = cv;
     }
-    const bg = detectCssBackground(last);
+    const bg = detectCssBackground(last, isSeen);
     if (bg) return bg;
     if (taintedCanvas) return { type: 'canvas-tainted', el: taintedCanvas };
-    if (isResponseComplete(last) && hasNativeDownloadControls(last)) return { type: 'native-download-only', el: last };
+    if (!skipped && isResponseComplete(last) && hasNativeDownloadControls(last)) return { type: 'native-download-only', el: last };
     return null;
   }
   // Quét quota/rate limit: chỉ model-response MỚI (index >= baseline) + disclaimers cùng lượt + alert MỚI.
@@ -473,7 +493,7 @@
     return rateHit;
   }
   function monitorResponse(token, ctx) {
-    const t0 = Date.now();
+    const t0 = ctx.startedAt;
     let completeSince = null;
     let softSince = null;
     return (async function () {
@@ -485,7 +505,7 @@
         const lastNew = newTurns.length ? newTurns[newTurns.length - 1] : null;
 
         // Có ảnh thì luôn lấy ảnh, kể cả khi câu trả lời nhắc tới chữ giống thông báo quota.
-        const visual = lastNew ? detectVisualAsset(lastNew) : null;
+        const visual = lastNew ? detectVisualAsset(lastNew, ctx.ignored) : null;
         if (visual) return { kind: 'visual', visual: visual };
         // Khung ảnh đã xuất hiện nhưng ảnh chưa xong: chờ tiếp tới timeout, không kết luận sớm.
         const rendering = !!lastNew && S.queryAllDeep('generated-image, .loader', lastNew).length > 0;
@@ -813,11 +833,89 @@
     }
   }
 
+  // Theo dõi + tải + kết thúc một lượt đã gửi (dùng chung cho lượt mới và lượt khôi phục).
+  async function followAndFinish(token, item, attemptKey, settings, baselineTurnCount, preAlerts) {
+    const itemId = item.id;
+    // 5) Theo dõi DOM; 6) Giữ Blob trước mọi thao tác khác, rồi DOWNLOADING → saveVisual
+    const ctx = { baselineTurnCount: baselineTurnCount, preAlerts: preAlerts, startedAt: Date.now(), ignored: new Set() };
+    let mon = null;
+    let asset = null;
+    for (;;) {
+      mon = await monitorResponse(token, ctx);
+      if (mon.kind === 'stopped') return 'stopped';
+      if (mon.kind === 'error') {
+        if (mon.code === 'E_QUOTA_EXCEEDED') return await settleQuota(token, itemId, mon.message);
+        return await settleError(token, itemId, mon.code, mon.message, settings);
+      }
+      asset = await acquireAsset(mon.visual, token);
+      if (asset.aborted || !alive(token)) return 'stopped';
+      const sig = sizeSignature(mon.visual, asset.blob);
+      if (!sig || !seenImageSignatures.has(sig)) break;
+      // ảnh cũ hiện lại dưới URL mới: bỏ qua, chờ tiếp ảnh mới
+      ctx.ignored.add(mon.visual.src ? srcSignature(mon.visual.src) : mon.visual.el);
+    }
+    await commit(token, function (state) {
+      patchItem(state.queue, itemId, function (cur) { return Object.assign({}, cur, { phase: 'DOWNLOADING' }); });
+      state.runtime.lastActionAt = Date.now();
+      return { log: { level: 'info', message: 'Đã thấy ảnh (' + mon.visual.type + '), bắt đầu tải cho prompt #' + item.index } };
+    });
+    ensureAlive(token);
+    const saved = await saveVisual(mon.visual, { token: token, item: item, attemptKey: attemptKey, settings: settings, asset: asset });
+    if (saved.aborted || !alive(token)) return 'stopped';
+    if (saved.ok) {
+      if (mon.visual.src) seenImageSignatures.add(srcSignature(mon.visual.src));
+      const savedSig = sizeSignature(mon.visual, asset.blob);
+      if (savedSig) seenImageSignatures.add(savedSig);
+      const doneRes = await commit(token, function (state) {
+        patchItem(state.queue, itemId, function (cur) {
+          return U.transitionPromptState(cur, 'SUCCESS', { finalFilename: saved.finalFilename, attemptKey: attemptKey }, state.settings).item;
+        });
+        state.runtime.currentPromptId = null;
+        state.runtime.lastActionAt = Date.now();
+        return {
+          log: {
+            level: 'info',
+            message: 'Đã tải xong ' + (saved.finalFilename || '(không rõ tên)') + (saved.deduplicated ? ' (dedup)' : '') + ' cho prompt #' + item.index
+          }
+        };
+      });
+      return doneRes ? 'done' : 'stopped';
+    }
+    // E_DOWNLOAD_FAIL → error_final ngay (Mục 0.7), không gửi lại prompt
+    return await settleError(token, itemId, 'E_DOWNLOAD_FAIL', saved.errorMessage || 'Tải ảnh thất bại', settings);
+  }
+
   // ---------- Một lượt chạy cho một prompt ----------
-  async function runAttempt(token, itemId, settings) {
+  function snapshotAlerts() {
+    const map = new Map();
+    for (const a of S.queryAllDeep('[role="alert"], mat-snack-bar-container', document)) map.set(a, textOf(a));
+    return map;
+  }
+  function normText(t) { return String(t || '').replace(/\s+/g, ' ').trim(); }
+  function onRootChatPath() { return /\/app\/?$/.test(location.pathname); }
+  function isBlankChat() {
+    return onRootChatPath() && !S.queryAllDeep('model-response', document).length && !S.queryAllDeep('user-query', document).length;
+  }
+  // Chỉ nhận model-response CUỐI khi user-query cùng lượt chứa prompt đã gửi. -> index | -1 (hết giờ)
+  async function findSentTurn(token, sentText) {
+    const want = normText(sentText);
+    const hit = await waitFor(token, function () {
+      const all = S.queryAllDeep('model-response', document);
+      if (!want || !all.length) return null;
+      const box = all[all.length - 1].closest('.conversation-container');
+      if (!box) return null;
+      const ok = S.queryAllDeep('user-query', box).some(function (u) { return normText(textOf(u)).indexOf(want) !== -1; });
+      return ok ? { index: all.length - 1 } : null;
+    }, RESTORE_WAIT_MS, POLL_MS);
+    return hit ? hit.index : -1;
+  }
+
+  // resume: null = lượt mới; 'unsent' = khôi phục khi chưa gửi; 'sent' = khôi phục sau khi đã gửi.
+  async function runAttempt(token, itemId, settings, resume) {
     const started = await commit(token, function (state) {
       let it = null;
       patchItem(state.queue, itemId, function (cur) {
+        if (resume) { it = cur; return cur; } // giữ attemptKey, retryCount, submittedAt
         const next = U.transitionPromptState(cur, 'START', {}, state.settings).item;
         next.phase = 'NAVIGATING_NEW_CHAT';
         it = next;
@@ -826,7 +924,7 @@
       if (!it) return { log: { level: 'warn', message: 'Không tìm thấy prompt trong hàng đợi: ' + itemId } };
       state.runtime.currentPromptId = it.id;
       state.runtime.lastActionAt = Date.now();
-      return { log: { level: 'info', message: 'Bắt đầu prompt #' + it.index + ' (lần thử ' + it.retryCount + ', ' + it.attemptKey + ')' } };
+      return { log: { level: 'info', message: (resume ? 'Khôi phục prompt #' : 'Bắt đầu prompt #') + it.index + ' (lần thử ' + it.retryCount + ', ' + it.attemptKey + ')' } };
     });
     if (!started) return 'stopped';
     const item = started.queue.find(function (x) { return x && x.id === itemId; });
@@ -836,11 +934,24 @@
 
     try {
       ensureAlive(token);
-      // 1) New Chat
-      if (settings.chatMode !== 'current_chat') {
+      if (resume === 'sent') {
+        const turn = await findSentTurn(token, buildPromptText(promptText, settings));
+        ensureAlive(token);
+        if (turn < 0) {
+          return await settleError(token, itemId, 'E_PAGE_RELOADED_AFTER_SUBMIT', 'Trang tải lại sau khi gửi, không còn câu trả lời của prompt này', settings);
+        }
+        return await followAndFinish(token, item, attemptKey, settings, turn, snapshotAlerts());
+      }
+      // Hội thoại cũ có thể được vẽ lại trễ: chờ trước khi lấy baseline.
+      if (resume && settings.chatMode === 'current_chat' && !onRootChatPath()) {
+        await waitFor(token, function () { return S.queryAllDeep('model-response', document).length || null; }, RESTORE_WAIT_MS, POLL_MS);
+      }
+      // 1) New Chat (khi khôi phục mà trang đã trắng thì không bấm lại, tránh lặp tải trang)
+      if (settings.chatMode !== 'current_chat' && !(resume && isBlankChat())) {
         const nc = await doNewChat(token);
         ensureAlive(token);
         if (!nc.ok) throw makeErr('E_SELECTOR_MISSING', nc.message || 'Không tìm thấy nút New Chat');
+        seenImageSignatures.clear();
       }
       // 2) INPUT_READY + điền prompt
       await commit(token, function (state) {
@@ -864,8 +975,7 @@
 
       // 3) baseline + alert có sẵn trước khi gửi
       const baselineTurnCount = S.queryAllDeep('model-response', document).length;
-      const preAlerts = new Map();
-      for (const a of S.queryAllDeep('[role="alert"], mat-snack-bar-container', document)) preAlerts.set(a, textOf(a));
+      const preAlerts = snapshotAlerts();
 
       // 4) Ghi submittedAt + phase SUBMITTED + lastActionAt XONG vào storage TRƯỚC khi click Send
       const submittedAt = Date.now();
@@ -880,43 +990,7 @@
       if (!btnToClick || !S.isSendReady(btnToClick)) throw makeErr('E_SEND_FAIL', 'Nút Send không sẵn sàng ngay trước khi bấm');
       btnToClick.click();
 
-      // 5) Theo dõi DOM
-      const mon = await monitorResponse(token, { baselineTurnCount: baselineTurnCount, preAlerts: preAlerts, submittedAt: submittedAt });
-      if (mon.kind === 'stopped') return 'stopped';
-      if (mon.kind === 'error') {
-        if (mon.code === 'E_QUOTA_EXCEEDED') return await settleQuota(token, itemId, mon.message);
-        return await settleError(token, itemId, mon.code, mon.message, settings);
-      }
-
-      // 6) Giữ Blob trước mọi thao tác khác, rồi DOWNLOADING → saveVisual
-      const asset = await acquireAsset(mon.visual, token);
-      if (asset.aborted || !alive(token)) return 'stopped';
-      await commit(token, function (state) {
-        patchItem(state.queue, itemId, function (cur) { return Object.assign({}, cur, { phase: 'DOWNLOADING' }); });
-        state.runtime.lastActionAt = Date.now();
-        return { log: { level: 'info', message: 'Đã thấy ảnh (' + mon.visual.type + '), bắt đầu tải cho prompt #' + item.index } };
-      });
-      ensureAlive(token);
-      const saved = await saveVisual(mon.visual, { token: token, item: item, attemptKey: attemptKey, settings: settings, asset: asset });
-      if (saved.aborted || !alive(token)) return 'stopped';
-      if (saved.ok) {
-        const doneRes = await commit(token, function (state) {
-          patchItem(state.queue, itemId, function (cur) {
-            return U.transitionPromptState(cur, 'SUCCESS', { finalFilename: saved.finalFilename, attemptKey: attemptKey }, state.settings).item;
-          });
-          state.runtime.currentPromptId = null;
-          state.runtime.lastActionAt = Date.now();
-          return {
-            log: {
-              level: 'info',
-              message: 'Đã tải xong ' + (saved.finalFilename || '(không rõ tên)') + (saved.deduplicated ? ' (dedup)' : '') + ' cho prompt #' + item.index
-            }
-          };
-        });
-        return doneRes ? 'done' : 'stopped';
-      }
-      // E_DOWNLOAD_FAIL → error_final ngay (Mục 0.7), không gửi lại prompt
-      return await settleError(token, itemId, 'E_DOWNLOAD_FAIL', saved.errorMessage || 'Tải ảnh thất bại', settings);
+      return await followAndFinish(token, item, attemptKey, settings, baselineTurnCount, preAlerts);
     } catch (err) {
       if (isAbortErr(err) || !alive(token)) return 'stopped';
       const code = (err && err.code) || 'E_INPUT_FAIL';
@@ -959,15 +1033,38 @@
     return Math.round(min + Math.random() * (max - min));
   }
 
-  async function runLoop(token, gen) {
+  async function getTabId() {
     try {
-      const tabId = await (async function () {
-        try {
-          const res = await sendRuntimeMessage({ type: 'GET_TAB_ID' });
-          if (res && typeof res.tabId === 'number') return res.tabId;
-        } catch (e) { /* bỏ qua */ }
+      const res = await sendRuntimeMessage({ type: 'GET_TAB_ID' });
+      if (res && typeof res.tabId === 'number') return res.tabId;
+    } catch (e) { /* bỏ qua */ }
+    return null;
+  }
+  function findRunning(queue, currentId) {
+    return queue.find(function (it) { return it && it.status === 'running' && it.id === currentId; }) ||
+      queue.find(function (it) { return it && it.status === 'running'; }) || null;
+  }
+  function isDownloaded(it) {
+    return it.phase === 'DOWNLOADED' || (Array.isArray(it.downloadedFilenames) && it.downloadedFilenames.length > 0);
+  }
+  function markDownloadedDone(it, settings) {
+    const names = Array.isArray(it.downloadedFilenames) ? it.downloadedFilenames : [];
+    return U.transitionPromptState(it, 'SUCCESS', { finalFilename: names[names.length - 1] || it.filename }, settings).item;
+  }
+  function startHeartbeat(token) {
+    return setInterval(function () {
+      commit(token, function (state) {
+        if (state.runtime.isRunning !== true || state.runtime.ownerTabId !== myTabId) return { skip: true };
+        state.runtime.lastActionAt = Date.now();
         return null;
-      })();
+      }).catch(noop);
+    }, HEARTBEAT_MS);
+  }
+
+  async function runLoop(token, gen, resume) {
+    let heartbeat = null;
+    try {
+      const tabId = await getTabId();
       ensureAlive(token);
       myTabId = tabId;
       if (typeof myTabId !== 'number') {
@@ -981,6 +1078,8 @@
         });
         return;
       }
+      heartbeat = startHeartbeat(token);
+      if (!resume) {
       // Tab khác đang chạy (còn hoạt động) thì không giành: chỉ một tab được ghi queue/runtime (Mục 7.2).
       const cur = (await chrome.storage.local.get('runtime')).runtime;
       ensureAlive(token);
@@ -992,6 +1091,14 @@
       // Ghi isRunning + ownerTabId (content.js tự ghi theo Mục 0.7 #8) và reset stopSignal cũ.
       const init = await commit(token, function (state) {
         const now = Date.now();
+        // Prompt 'running' còn sót từ tab đã chết: không để bị bỏ quên.
+        state.queue = state.queue.map(function (it) {
+          if (!it || it.status !== 'running') return it;
+          if (isDownloaded(it)) return markDownloadedDone(it, state.settings);
+          const next = U.transitionPromptState(it, 'USER_STOP', {}, state.settings).item;
+          next.errorCode = null;
+          return next;
+        });
         state.runtime.isRunning = true;
         state.runtime.ownerTabId = myTabId;
         state.runtime.currentPromptId = null;
@@ -1001,11 +1108,33 @@
         return { log: { level: 'info', message: 'Bắt đầu xử lý hàng đợi' }, stopSignal: { requested: false, ts: null } };
       });
       if (!init) return;
+      } else {
+        // Khôi phục: không reset stopSignal/startedAt. Prompt đã tải xong thì chốt done ngay.
+        const restored = await commit(token, function (state) {
+          state.runtime.lastActionAt = Date.now();
+          const logs = [{ level: 'info', message: 'Trang đã nạp lại, khôi phục hàng đợi' }];
+          const cur = findRunning(state.queue, state.runtime.currentPromptId);
+          if (cur && isDownloaded(cur)) {
+            patchItem(state.queue, cur.id, function (it) { return markDownloadedDone(it, state.settings); });
+            state.runtime.currentPromptId = null;
+            logs.push({ level: 'info', message: 'Prompt #' + cur.index + ' đã tải ảnh trước khi nạp lại, không tải lại' });
+          }
+          return { logsPush: logs };
+        });
+        if (!restored) return;
+        await waitFor(token, function () { return runHealthCheckSafe().ok || null; }, RESTORE_WAIT_MS, 250);
+      }
       // Health check bắt buộc trước khi chạy (BR-13)
       const hc = runHealthCheckSafe();
       if (!hc.ok) {
         const missing = Array.isArray(hc.missingKeys) ? hc.missingKeys.join(', ') : '';
         await commit(token, function (state) {
+          state.queue = state.queue.map(function (it) {
+            if (!it || it.status !== 'running') return it;
+            const next = U.transitionPromptState(it, 'USER_STOP', {}, state.settings).item;
+            next.errorCode = 'E_SELECTOR_MISSING';
+            return next;
+          });
           state.runtime.isRunning = false;
           state.runtime.ownerTabId = null;
           state.runtime.currentPromptId = null;
@@ -1018,16 +1147,28 @@
       await commit(token, function () { return { log: { level: 'info', message: 'Health check passed' } }; });
       ensureAlive(token);
 
-      let needDelay = false;
+      let needDelay = !!resume; // nạp lại lúc đang nghỉ giữa hai prompt: vẫn nghỉ rồi mới chạy
+      let resumePending = !!resume;
       for (;;) {
         ensureAlive(token);
         const snap = await readSnapshot();
         ensureAlive(token);
         const queue = Array.isArray(snap.queue) ? snap.queue : [];
         const settings = normSettings(snap.settings);
-        const item = queue.find(function (it) { return it && (it.status === 'pending' || it.status === 'error'); });
+        let item = null;
+        let mode = null;
+        if (resumePending) {
+          resumePending = false;
+          const cur = (await chrome.storage.local.get('runtime')).runtime;
+          ensureAlive(token);
+          item = findRunning(queue, cur && cur.currentPromptId);
+          if (item) mode = item.submittedAt ? 'sent' : 'unsent';
+        }
+        if (!item) item = queue.find(function (it) { return it && (it.status === 'pending' || it.status === 'error'); });
         if (!item) break;
-        if (item.status === 'error') {
+        if (mode) {
+          // lượt khôi phục: chạy ngay, không nghỉ
+        } else if (item.status === 'error') {
           const rc = Math.max(1, Math.trunc(Number(item.retryCount) || 1));
           const ms = BACKOFF_BASE_MS * Math.pow(2, rc - 1);
           await commit(token, function (state) {
@@ -1049,7 +1190,7 @@
           ensureAlive(token);
           needDelay = false;
         }
-        const outcome = await runAttempt(token, item.id, settings);
+        const outcome = await runAttempt(token, item.id, settings, mode);
         if (outcome === 'stopped' || !alive(token)) return;
         if (outcome === 'selector') { await finishQueue(token, 'E_SELECTOR_MISSING'); return; }
         if (outcome === 'quota') { await finishQueue(token, 'E_QUOTA_EXCEEDED'); return; }
@@ -1071,12 +1212,18 @@
         return { log: { level: 'error', message: '[E_INPUT_FAIL] Lỗi không mong đợi trong vòng lặp: ' + errText(err) } };
       }).catch(noop);
     } finally {
+      if (heartbeat !== null) clearInterval(heartbeat);
       if (gen === loopGen) loopActive = false;
     }
   }
 
   function handleStartQueue() {
+    if (booting) { booting.start = true; booting.stop = false; return true; } // boot() quyết định, không tạo vòng thứ hai
     if (loopActive) return false; // gọi lần hai khi đang chạy: không tạo vòng lặp thứ hai
+    startLoop(false);
+    return true;
+  }
+  function startLoop(resume) {
     loopActive = true;
     isAborted = false;
     stopReason = null;
@@ -1084,8 +1231,61 @@
     const token = ++runSeq;
     activeToken = token;
     try { fetchAbort = new AbortController(); } catch (e) { fetchAbort = null; }
-    runLoop(token, gen).catch(noop);
-    return true;
+    runLoop(token, gen, resume).catch(noop);
+  }
+
+  // ---------- Khôi phục khi content.js nạp lại (Mục 11.3A) ----------
+  // Stop hoặc khoá cũ: trả lại hàng đợi, không tự chạy.
+  function releaseOwner(tabId, reason) {
+    return commit(null, function (state) {
+      if (state.runtime.isRunning !== true || state.runtime.ownerTabId !== tabId) return { skip: true };
+      state.queue = state.queue.map(function (it) {
+        if (!it || it.status !== 'running') return it;
+        if (isDownloaded(it)) return markDownloadedDone(it, state.settings);
+        const next = U.transitionPromptState(it, 'USER_STOP', {}, state.settings).item;
+        if (!reason) next.errorCode = null;
+        return next;
+      });
+      state.runtime.isRunning = false;
+      state.runtime.ownerTabId = null;
+      state.runtime.currentPromptId = null;
+      state.runtime.lastStopReason = reason;
+      state.runtime.lastActionAt = Date.now();
+      return {
+        log: {
+          level: 'warn',
+          message: reason ? '[' + reason + '] Đã dừng hàng đợi' : 'Hàng đợi không hoạt động quá ' + STALE_OWNER_MS + 'ms, dừng an toàn'
+        }
+      };
+    });
+  }
+  async function boot() {
+    const flags = { start: false, stop: false };
+    booting = flags;
+    try {
+      const first = (await chrome.storage.local.get('runtime')).runtime;
+      if (!first || first.isRunning !== true) return;
+      const tabId = await getTabId();
+      if (tabId === null || tabId !== first.ownerTabId) return;
+      const data = await chrome.storage.local.get(['runtime', 'stopSignal']);
+      const rt = data.runtime;
+      if (!rt || rt.isRunning !== true || rt.ownerTabId !== tabId) return;
+      myTabId = tabId;
+      const userStop = flags.stop || !!(data.stopSignal && data.stopSignal.requested === true);
+      if (userStop || Date.now() - (Number(rt.lastActionAt) || 0) > STALE_OWNER_MS) {
+        await releaseOwner(tabId, userStop ? 'E_USER_STOPPED' : null);
+        return;
+      }
+      booting = null;
+      startLoop(true);
+    } catch (e) {
+      console.warn('[Gemini Auto Image] Không khôi phục được hàng đợi: ' + errText(e));
+    } finally {
+      if (booting === flags) {
+        booting = null;
+        if (flags.start) handleStartQueue();
+      }
+    }
   }
 
   // ---------- Message + storage listeners ----------
@@ -1141,4 +1341,5 @@
       if (nv && nv.requested === true) requestStop('E_USER_STOPPED');
     });
   }
+  if (typeof chrome !== 'undefined' && chrome.storage && chrome.storage.local && U && S) boot();
 })();
