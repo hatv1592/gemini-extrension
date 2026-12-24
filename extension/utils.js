@@ -49,9 +49,10 @@
   // Quy ước (chủ dự án chốt): maxRetries=3 = 1 lần đầu + 3 retry: lỗi thứ 1/2/3 -> 'error',
   // retryCount 1/2/3, backoffMs 3000/6000/12000; lỗi thứ 4 -> 'error_final' (backoffMs 0).
   // QUOTA_EXCEEDED/USER_STOP -> 'pending', retryCount giữ nguyên (BR-06/BR-07).
+  // Mục 0.7: E_NO_IMAGE_RETURNED retry tối đa 1 lần (và không vượt maxRetries) rồi 'error_final';
+  // E_DOWNLOAD_FAIL -> 'error_final' ngay (không gửi lại prompt; việc tải lại chính ảnh do content.js lo).
   // START cấp attemptKey=`${id}:r${retryCount}`, reset phase='IDLE', submittedAt=null.
   // ERROR/QUOTA_EXCEEDED/USER_STOP kết thúc lượt: attemptKey=null, phase='IDLE', submittedAt=null.
-  // Không có chính sách retry riêng cho E_NO_IMAGE_RETURNED hay E_DOWNLOAD_FAIL (đi luồng ERROR chung).
   function transitionPromptState(item, eventType, payload, settings) {
     const src = item && typeof item === 'object' ? item : {};
     const p = payload && typeof payload === 'object' ? payload : {};
@@ -88,11 +89,16 @@
     } else if (eventType === 'ERROR') {
       const rawMax = settings && typeof settings === 'object' ? Number(settings.maxRetries) : NaN;
       const maxRetries = Number.isFinite(rawMax) ? Math.min(10, Math.max(0, Math.trunc(rawMax))) : 3;
+      const code = typeof p.errorCode === 'string' ? p.errorCode : null;
+      // Mục 0.7: E_NO_IMAGE_RETURNED chỉ được retry 1 lần; E_DOWNLOAD_FAIL không retry (error_final ngay).
+      let effectiveMax = maxRetries;
+      if (code === 'E_NO_IMAGE_RETURNED') effectiveMax = Math.min(maxRetries, 1);
+      else if (code === 'E_DOWNLOAD_FAIL') effectiveMax = 0;
       next.retryCount = cur + 1;
-      next.errorCode = typeof p.errorCode === 'string' ? p.errorCode : null;
+      next.errorCode = code;
       next.errorMessage = errMsg;
       endAttempt();
-      if (next.retryCount <= maxRetries) {
+      if (next.retryCount <= effectiveMax) {
         next.status = 'error';
         backoffMs = BACKOFF_BASE_MS * Math.pow(2, next.retryCount - 1);
       } else {

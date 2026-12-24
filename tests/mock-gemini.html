@@ -1,0 +1,253 @@
+<!doctype html>
+<html lang="vi">
+<head>
+<meta charset="utf-8">
+<title>Mock Gemini – P4a (mở trực tiếp bằng Chrome)</title>
+<style>
+  body { margin: 0; font-family: system-ui, sans-serif; }
+  #panel { position: sticky; top: 0; z-index: 10; background: #f5f7fa; border-bottom: 1px solid #c9d1d9; padding: 8px 12px; font-size: 13px; }
+  #panel textarea { width: 520px; height: 92px; font-family: monospace; font-size: 12px; vertical-align: top; }
+  #panel button { margin: 2px 4px 2px 0; padding: 4px 10px; cursor: pointer; }
+  #panel pre { margin: 4px 0; padding: 6px; background: #fff; border: 1px solid #d0d7de; max-height: 150px; overflow: auto; white-space: pre-wrap; font-size: 12px; }
+  #fake { padding: 8px 12px; border-top: 2px dashed #bbb; }
+  .row { margin-bottom: 4px; }
+  bard-sidenav, chat-window, input-area-v2, model-response, user-query, .b { display: block; }
+  a, button { display: inline-block; min-width: 40px; min-height: 24px; }
+  .ql-editor { min-height: 40px; width: 500px; border: 1px solid #aaa; }
+  .ql-clipboard { position: absolute; left: -9999px; width: 10px; height: 10px; }
+</style>
+</head>
+<body>
+
+<div id="panel">
+  <div class="row"><b>Mock Gemini – P4a</b> (file://, tự nạp ../extension/utils.js + selectors.js + content.js, giả lập chrome.storage.local / chrome.runtime)</div>
+  <div class="row">
+    Kịch bản:
+    <button id="sc1" type="button">1. Thành công (IMG + CANVAS)</button>
+    <button id="sc2" type="button">2. Hết quota</button>
+    <button id="sc3" type="button">3. Trả text không ảnh</button>
+    <button id="sc4" type="button">4. Treo timeout / Stop</button>
+  </div>
+  <div class="row">
+    <textarea id="prompts" spellcheck="false"></textarea>
+    <div style="display:inline-block;vertical-align:top;width:420px">
+      <div>
+        <button id="run" type="button">Nạp hàng đợi + START_QUEUE</button>
+        <button id="stop" type="button">STOP_QUEUE</button>
+      </div>
+      <div>
+        <button id="ping" type="button">PING_GEMINI_TAB</button>
+        <button id="health" type="button">HEALTH_CHECK</button>
+      </div>
+      <div style="margin-top:4px;color:#57606a">
+        Cài đặt cố định: delay 0.5–1s, maxRetries 1, new_chat, renameFile. Timeout 90s (HANG) – bấm Stop để dừng &lt; 1s.
+        <br>Quy ước tag: [IMG], [CANVAS], [QUOTA], [TEXT], [RATE], [HANG].
+      </div>
+    </div>
+  </div>
+  <pre id="resp">Phản hồi message: (chưa có)</pre>
+  <pre id="status">Trạng thái: (chưa có)</pre>
+</div>
+
+<div id="fake">
+<!-- ===== Trang Gemini giả (dựa trên p4a-page.html) ===== -->
+<bard-sidenav><div class="top-action-list"><gem-nav-list-item><a mat-list-item href="/app" id="nc"><mat-icon data-mat-icon-name="gemini_chat" fonticon="gemini_chat"></mat-icon>Cuộc trò chuyện mới</a></gem-nav-list-item></div>
+<infinite-scroller><div data-test-id="all-conversations"><div data-test-id="conversation"><a href="/app/old1">old chat</a></div></div></infinite-scroller></bard-sidenav>
+<chat-window><div id="conv" style="min-height:50px"></div><input-area-v2><div data-test-id="textarea-wrapper"><rich-textarea><div class="ql-editor" contenteditable="true" role="textbox"><p><br></p></div><div class="ql-clipboard" contenteditable="true" tabindex="-1"></div></rich-textarea></div>
+<div class="input-buttons-wrapper-bottom" id="act"><speech-dictation-mic-button><button aria-label="Micrô">mic</button></speech-dictation-mic-button></div></input-area-v2></chat-window>
+</div>
+
+<script>
+// ---------- 1) Hành vi trang Gemini giả ----------
+const $ = s => document.querySelector(s), ed = $('.ql-editor'), conv = $('#conv');
+window.__sent = []; window.__clip = 0; window.__violations = []; window.__downloads = [];
+let seen = {}, blobs = [], gen = 0, busy = false;
+const mk = (t, a = {}, ...k) => { const e = document.createElement(t); for (const [x, y] of Object.entries(a)) e.setAttribute(x, y); e.append(...k); return e; };
+function read() { const bl = [...ed.children].filter(c => /^(P|DIV)$/.test(c.tagName)); return (bl.length ? bl.map(b => b.innerText.replace(/\n+$/, '')).join('\n') : ed.innerText).replace(/\n+/g, '\n').trim(); }
+function draw() {
+  const old = $('[data-test-id="send-button-container"]');
+  if (busy) { old?.remove(); $('#act').append(btn('Dừng tạo câu trả lời', 'stop', () => {})); return; }
+  if (!read()) { old?.remove(); return; }
+  if (old && old.dataset.k === 'send') return;
+  old?.remove(); const c = btn('Gửi tin nhắn', 'arrow_upward', send); const b = c.querySelector('button');
+  b.setAttribute('aria-disabled', 'true'); b.disabled = true; $('#act').append(c);
+  setTimeout(() => { b.disabled = false; b.setAttribute('aria-disabled', 'false'); }, 150);
+}
+function btn(l, i, f) { const b = mk('button', { 'aria-label': l }, mk('mat-icon', { 'data-mat-icon-name': i, fonticon: i })); b.onclick = f; const c = mk('div', { 'data-test-id': 'send-button-container' }, mk('gem-icon-button', { class: 'send-button submit' }, b)); c.dataset.k = i === 'stop' ? 'stop' : 'send'; return c; }
+ed.addEventListener('input', () => setTimeout(draw, 80));
+$('.ql-clipboard').addEventListener('input', () => window.__clip++);
+ed.addEventListener('keydown', e => { if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); send(); } });
+$('#nc').onclick = e => { e.preventDefault(); if (e.target.closest('#nc')) setTimeout(() => { gen++; busy = false; conv.replaceChildren(); blobs.forEach(URL.revokeObjectURL); blobs = []; ed.replaceChildren(mk('p', {}, mk('br'))); draw(); }, 150); };
+document.querySelectorAll('[data-test-id="conversation"] a').forEach(a => a.onclick = e => { e.preventDefault(); window.__violations.push('clicked history'); });
+function cv(w, h, c) { const x = document.createElement('canvas'); x.width = w; x.height = h; const g = x.getContext('2d'); g.fillStyle = c; g.fillRect(0, 0, w, h); return x; }
+const blobUrl = x => new Promise(r => x.toBlob(b => { const u = URL.createObjectURL(b); blobs.push(u); r(u); }));
+async function send() {
+  const text = read(); if (!text || busy) return;
+  const my = gen; busy = true; const n = window.__sent.push({ text, ts: Date.now(), turns: document.querySelectorAll('model-response').length });
+  ed.replaceChildren(mk('p', {}, mk('br'))); draw();
+  const up = mk('img', { 'data-test-id': 'uploaded-img', src: await blobUrl(cv(600, 600, 'red')) });
+  const md = mk('div', { class: 'markdown b', 'aria-busy': 'true' }, '...'), mr = mk('model-response', {}, md);
+  conv.append(mk('div', { class: 'conversation-container b' }, mk('user-query', {}, text, up), mr, mk('model-response-disclaimers', {}, 'Gemini có thể mắc lỗi')));
+  const k = (text.match(/\[(\w+)\]/) || [])[1]; const times = seen[text] = (seen[text] || 0) + 1; const wait = ms => new Promise(r => setTimeout(r, ms));
+  await wait(400); if (my !== gen) return;
+  const fin = t => { md.textContent = t; md.setAttribute('aria-busy', 'false'); mr.append(mk('div', { class: 'response-footer complete b' }, mk('message-actions', {}, mk('button', { 'data-test-id': 'thumb-up-button' }, 'up'), mk('button', { 'data-test-id': 'regenerate-button' }, 're')))); busy = false; draw(); };
+  if (k === 'HANG') return;
+  if (k === 'QUOTA') return fin('Tôi có thể tạo thêm ảnh ngay khi giới hạn của bạn được đặt lại. Kiểm tra mức sử dụng trong phần Cài đặt.');
+  if (k === 'TEXT') return fin('Rất tiếc, tôi không thể vẽ hình này.');
+  if (k === 'RATE' && times === 1) return fin('Too many requests. Please try again later.');
+  mr.append(mk('img', { src: await blobUrl(cv(64, 64, 'green')), class: 'avatar' })); const pic = cv(512 + n, 384, 'blue');
+  if (k === 'CANVAS') { mr.append(mk('generated-image', {}, mk('single-image', {}, pic))); await wait(300); return fin('Xong'); }
+  const im = mk('img', { class: 'image' });
+  mr.append(mk('generated-image', {}, mk('div', { class: 'loader' }), mk('single-image', {}, mk('button', { class: 'image-button' }, im))));
+  await wait(500); if (my !== gen) return;
+  im.src = await blobUrl(pic); await im.decode(); im.classList.add('loaded'); mr.querySelector('.loader')?.remove(); await wait(200); fin('Đây là ảnh');
+}
+</script>
+
+<script>
+// ---------- 2) Giả lập chrome.* tối thiểu cho content.js ----------
+(function () {
+  const store = {};
+  const changeListeners = [];
+  const msgListeners = [];
+  const clone = v => v === undefined ? undefined : JSON.parse(JSON.stringify(v));
+  function get(keys) {
+    return new Promise(resolve => {
+      const out = {};
+      if (keys == null) Object.assign(out, clone(store));
+      else if (typeof keys === 'string') { if (keys in store) out[keys] = clone(store[keys]); }
+      else if (Array.isArray(keys)) { for (const k of keys) if (k in store) out[k] = clone(store[k]); }
+      else if (typeof keys === 'object') { for (const k of Object.keys(keys)) out[k] = k in store ? clone(store[k]) : clone(keys[k]); }
+      resolve(out);
+    });
+  }
+  function set(obj) {
+    return new Promise(resolve => {
+      const changes = {};
+      for (const k of Object.keys(obj || {})) {
+        changes[k] = { oldValue: clone(store[k]), newValue: clone(obj[k]) };
+        store[k] = clone(obj[k]);
+      }
+      resolve();
+      setTimeout(() => { for (const l of changeListeners.slice()) { try { l(changes, 'local'); } catch (e) { console.error(e); } } }, 0);
+    });
+  }
+  function clear() {
+    return new Promise(resolve => {
+      const changes = {};
+      for (const k of Object.keys(store)) { changes[k] = { oldValue: clone(store[k]), newValue: undefined }; delete store[k]; }
+      resolve();
+      setTimeout(() => { for (const l of changeListeners.slice()) { try { l(changes, 'local'); } catch (e) { console.error(e); } } }, 0);
+    });
+  }
+  function fakeDownload(msg) {
+    try {
+      const pad3 = String(msg.index || 1).padStart(3, '0');
+      const fname = msg.renameFile === false ? pad3 + '.png' : String(msg.baseFilename || (pad3 + '-prompt.png'));
+      const a = document.createElement('a');
+      a.href = msg.url; a.download = fname; a.style.display = 'none';
+      document.body.appendChild(a); a.click(); setTimeout(() => a.remove(), 100);
+      window.__downloads.push({ name: fname, ts: Date.now(), url: String(msg.url).slice(0, 32) + '…' });
+      return { type: 'DOWNLOAD_RESULT', ok: true, finalFilename: fname, deduplicated: false, errorCode: null, error: null };
+    } catch (e) {
+      return { type: 'DOWNLOAD_RESULT', ok: false, finalFilename: null, deduplicated: false, errorCode: 'E_DOWNLOAD_FAIL', error: String(e && e.message || e) };
+    }
+  }
+  // Giống thực tế: GET_TAB_ID / DOWNLOAD_IMAGE / UPDATE_BADGE do background trả lời; còn lại tới content.js.
+  function sendMessage(msg) {
+    return new Promise(resolve => {
+      if (msg && (msg.type === 'GET_TAB_ID' || msg.type === 'DOWNLOAD_IMAGE' || msg.type === 'UPDATE_BADGE')) {
+        if (msg.type === 'GET_TAB_ID') return resolve({ tabId: 1 });
+        if (msg.type === 'UPDATE_BADGE') return resolve({ ok: true });
+        return resolve(fakeDownload(msg));
+      }
+      let responded = false, asyncUsed = false;
+      const sendResponse = r => { if (responded) return; responded = true; resolve(r); };
+      for (const l of msgListeners.slice()) {
+        try { if (l(msg, {}, sendResponse) === true) asyncUsed = true; } catch (e) { console.error(e); }
+      }
+      if (!asyncUsed && !responded) resolve(undefined);
+    });
+  }
+  window.chrome = {
+    runtime: {
+      onMessage: { addListener: fn => msgListeners.push(fn) },
+      sendMessage: sendMessage
+    },
+    storage: {
+      local: { get: get, set: set, clear: clear },
+      onChanged: { addListener: fn => changeListeners.push(fn) }
+    }
+  };
+  window.__mockStorage = { get: get, set: set, clear: clear, onChange: fn => changeListeners.push(fn), send: sendMessage };
+})();
+</script>
+
+<!-- Thứ tự nạp bắt buộc như manifest: utils.js → selectors.js → content.js -->
+<script src="../extension/utils.js"></script>
+<script src="../extension/selectors.js"></script>
+<script src="../extension/content.js"></script>
+
+<script>
+// ---------- 3) Bảng điều khiển thủ công ----------
+(function () {
+  const U = window.GeminiUtils;
+  const ms = window.__mockStorage;
+  const $p = id => document.getElementById(id);
+  const ta = $p('prompts');
+  const SCENARIOS = {
+    sc1: '[IMG] con mèo đỏ\n\n[CANVAS] dòng một\ndòng hai',
+    sc2: '[QUOTA] x\n\n[IMG] y',
+    sc3: '[TEXT] x\n\n[IMG] y',
+    sc4: '[HANG] x\n\n[IMG] y'
+  };
+  for (const id of Object.keys(SCENARIOS)) $p(id).onclick = () => { ta.value = SCENARIOS[id]; showResp('Đã nạp kịch bản ' + id + '. Bấm "Nạp hàng đợi + START_QUEUE".'); };
+  ta.value = SCENARIOS.sc1;
+
+  async function refresh() {
+    const all = await ms.get(null);
+    const q = Array.isArray(all.queue) ? all.queue : [];
+    const rt = all.runtime || {};
+    const logs = Array.isArray(all.logs) ? all.logs : [];
+    const lines = [];
+    lines.push('runtime: isRunning=' + rt.isRunning + ' ownerTabId=' + rt.ownerTabId + ' currentPromptId=' + rt.currentPromptId + ' lastStopReason=' + rt.lastStopReason);
+    lines.push('stats: ' + JSON.stringify(rt.stats || {}));
+    for (const it of q) lines.push('#' + it.index + ' [' + it.status + '] phase=' + it.phase + ' retry=' + it.retryCount + ' err=' + it.errorCode + ' file=' + (it.filename || '-'));
+    lines.push('window.__sent=' + window.__sent.length + ' | __downloads=' + window.__downloads.length + ' | __violations=' + window.__violations.length + ' | __clip=' + window.__clip);
+    lines.push('--- logs (' + logs.length + ') ---');
+    for (const l of logs.slice(-8)) lines.push('[' + l.level + '] ' + l.message);
+    $p('status').textContent = lines.join('\n');
+  }
+  function showResp(r) { $p('resp').textContent = 'Phản hồi message: ' + JSON.stringify(r); }
+
+  $p('run').onclick = async function () {
+    const prompts = U.parsePrompts(ta.value);
+    if (!prompts.length) { showResp('Không có prompt nào (phân tách bằng dòng trống).'); return; }
+    const now = Date.now();
+    const queue = prompts.map((prompt, i) => ({
+      id: 'p_' + now + '_' + (i + 1), index: i + 1, prompt: prompt, status: 'pending', retryCount: 0,
+      attemptKey: null, phase: 'IDLE', submittedAt: null, downloadedFilenames: [], downloadedForAttempt: null,
+      errorCode: null, errorMessage: null, filename: null, createdAt: now
+    }));
+    await ms.clear();
+    await ms.set({
+      settings: { delayMinSec: 0.5, delayMaxSec: 1, maxRetries: 1, chatMode: 'new_chat', renameFile: true, saveFolder: 'gemini-auto', aspectRatio: 'auto', imageQuality: 'auto', language: 'vi' },
+      queue: queue,
+      runtime: { isRunning: false, ownerTabId: null, currentPromptId: null, startedAt: null, lastActionAt: null, stats: { total: 0, done: 0, error: 0, pending: 0 }, lastStopReason: null },
+      logs: [],
+      stopSignal: { requested: false, ts: null },
+      pendingTickets: []
+    });
+    showResp(await ms.send({ type: 'START_QUEUE' }));
+    refresh();
+  };
+  $p('stop').onclick = async function () { showResp(await ms.send({ type: 'STOP_QUEUE' })); refresh(); };
+  $p('ping').onclick = async function () { showResp(await ms.send({ type: 'PING_GEMINI_TAB' })); };
+  $p('health').onclick = async function () { showResp(await ms.send({ type: 'HEALTH_CHECK' })); };
+
+  ms.onChange(function () { refresh(); });
+  refresh();
+})();
+</script>
+</body>
+</html>

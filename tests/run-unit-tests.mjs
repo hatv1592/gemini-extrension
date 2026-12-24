@@ -405,15 +405,71 @@ group('transitionPromptState', () => {
     assert.equal(final.item.status, 'error_final');
   });
 
-  test('E_NO_IMAGE_RETURNED và E_DOWNLOAD_FAIL đi luồng retry chung (không chính sách riêng)', () => {
-    for (const code of ['E_NO_IMAGE_RETURNED', 'E_DOWNLOAD_FAIL']) {
-      const item = utils.transitionPromptState(makeItem(), 'START', {}, settings).item;
-      const err = utils.transitionPromptState(item, 'ERROR', { errorCode: code, errorMessage: 'x' }, settings);
-      assert.equal(err.item.status, 'error');
-      assert.equal(err.item.retryCount, 1);
-      assert.equal(err.backoffMs, 3000);
-      assert.equal(err.item.errorCode, code);
-    }
+  test('E_NO_IMAGE_RETURNED (Mục 0.7): retry tối đa 1 lần rồi error_final, dù maxRetries = 3', () => {
+    const item = utils.transitionPromptState(makeItem(), 'START', {}, settings).item;
+    const e1 = utils.transitionPromptState(item, 'ERROR', { errorCode: 'E_NO_IMAGE_RETURNED', errorMessage: 'chỉ trả text' }, settings);
+    assert.equal(e1.item.status, 'error');
+    assert.equal(e1.item.retryCount, 1);
+    assert.equal(e1.backoffMs, 3000);
+    assert.equal(e1.item.errorCode, 'E_NO_IMAGE_RETURNED');
+    assert.equal(e1.item.attemptKey, null);
+    assert.equal(e1.item.phase, 'IDLE');
+    assert.equal(e1.item.submittedAt, null);
+    assert.equal(e1.isFinal, false);
+
+    const s1 = utils.transitionPromptState(e1.item, 'START', {}, settings).item;
+    const e2 = utils.transitionPromptState(s1, 'ERROR', { errorCode: 'E_NO_IMAGE_RETURNED', errorMessage: 'chỉ trả text' }, settings);
+    assert.equal(e2.item.status, 'error_final');
+    assert.equal(e2.item.retryCount, 2);
+    assert.equal(e2.backoffMs, 0);
+    assert.equal(e2.item.errorCode, 'E_NO_IMAGE_RETURNED');
+    assert.equal(e2.item.attemptKey, null);
+    assert.equal(e2.item.phase, 'IDLE');
+    assert.equal(e2.isFinal, true);
+  });
+
+  test('E_NO_IMAGE_RETURNED không vượt maxRetries: maxRetries = 0 → error_final ngay; maxRetries = 1 → vẫn chỉ 1 retry', () => {
+    const s0 = { maxRetries: 0 };
+    const i0 = utils.transitionPromptState(makeItem(), 'START', {}, s0).item;
+    const z = utils.transitionPromptState(i0, 'ERROR', { errorCode: 'E_NO_IMAGE_RETURNED' }, s0);
+    assert.equal(z.item.status, 'error_final');
+    assert.equal(z.item.retryCount, 1);
+    assert.equal(z.backoffMs, 0);
+    assert.equal(z.isFinal, true);
+
+    const s1 = { maxRetries: 1 };
+    const i1 = utils.transitionPromptState(makeItem(), 'START', {}, s1).item;
+    const a = utils.transitionPromptState(i1, 'ERROR', { errorCode: 'E_NO_IMAGE_RETURNED' }, s1);
+    assert.equal(a.item.status, 'error');
+    assert.equal(a.item.retryCount, 1);
+    assert.equal(a.backoffMs, 3000);
+    const b = utils.transitionPromptState(utils.transitionPromptState(a.item, 'START', {}, s1).item, 'ERROR', { errorCode: 'E_NO_IMAGE_RETURNED' }, s1);
+    assert.equal(b.item.status, 'error_final');
+    assert.equal(b.item.retryCount, 2);
+    assert.equal(b.backoffMs, 0);
+
+    const s5 = { maxRetries: 5 };
+    const i5 = utils.transitionPromptState(makeItem(), 'START', {}, s5).item;
+    const c = utils.transitionPromptState(i5, 'ERROR', { errorCode: 'E_NO_IMAGE_RETURNED' }, s5);
+    assert.equal(c.item.status, 'error');
+    assert.equal(c.backoffMs, 3000);
+    const d = utils.transitionPromptState(utils.transitionPromptState(c.item, 'START', {}, s5).item, 'ERROR', { errorCode: 'E_NO_IMAGE_RETURNED' }, s5);
+    assert.equal(d.item.status, 'error_final');
+    assert.equal(d.backoffMs, 0);
+  });
+
+  test('E_DOWNLOAD_FAIL (Mục 0.7): sang error_final ngay, không backoff, không gửi lại prompt', () => {
+    const item = utils.transitionPromptState(makeItem(), 'START', {}, settings).item;
+    const out = utils.transitionPromptState(deepFreeze({ ...item, phase: 'DOWNLOADING', submittedAt: 1000 }), 'ERROR', { errorCode: 'E_DOWNLOAD_FAIL', errorMessage: 'tải lỗi' }, settings);
+    assert.equal(out.item.status, 'error_final');
+    assert.equal(out.item.retryCount, 1);
+    assert.equal(out.item.errorCode, 'E_DOWNLOAD_FAIL');
+    assert.equal(out.item.errorMessage, 'tải lỗi');
+    assert.equal(out.backoffMs, 0);
+    assert.equal(out.isFinal, true);
+    assert.equal(out.item.attemptKey, null);
+    assert.equal(out.item.phase, 'IDLE');
+    assert.equal(out.item.submittedAt, null);
   });
 });
 

@@ -1,4 +1,983 @@
-// P1 stub — P4 sẽ triển khai đầy đủ (Classic Script, content script).
+// extension/content.js — Classic Script (content script) — P4a: vòng lặp chính.
+// Phạm vi: PING_GEMINI_TAB / HEALTH_CHECK / START_QUEUE / STOP_QUEUE, health check trước khi chạy,
+// vòng lặp tuần tự (New Chat, điền prompt, gửi, theo dõi DOM, tải ảnh Bậc 1/2, delay, retry/backoff),
+// Stop < 1s, single-writer qua một chuỗi ghi tuần tự duy nhất, logs tối đa 500.
+// Chưa làm (phase sau): khôi phục sau reload, stale lock, seenImageSignatures (P4c); Bậc 3/4 (P4b); popup (P5).
 (function () {
   'use strict';
+
+  const IMAGE_TIMEOUT_MS = 90000;
+  const POLL_MS = 100;
+  const SEND_READY_POLL_MS = 80;
+  const NO_IMAGE_GRACE_MS = 800;
+  const SOFT_ERROR_MS = 2000; // câu báo lỗi trong model-response phải đứng yên chừng này nếu chưa có footer
+  const STALE_OWNER_MS = 180000;
+  const NEW_CHAT_SETTLE_MS = 250;
+  const NEW_CHAT_TIMEOUT_MS = 5000;
+  const SEND_READY_TIMEOUT_MS = 5000;
+  const BACKOFF_BASE_MS = 3000;
+  const MAX_DATA_URL_BYTES = Math.floor(1.4 * 1024 * 1024);
+  const MAX_HARD_BYTES = 15 * 1024 * 1024;
+  const MAX_LOGS = 500;
+  const DOWNLOAD_RETRIES = 2; // tải lại chính ảnh đó tối đa 2 lần (Mục 0.7)
+
+  const U = globalThis.GeminiUtils || null;
+  const S = globalThis.GeminiSelectors || null;
+  const noop = function () {};
+
+  // ---------- Trạng thái RAM ----------
+  let myTabId = null;
+  let writeChain = Promise.resolve(); // chuỗi tuần tự duy nhất cho mọi lần ghi queue/runtime/logs
+  let runSeq = 0;        // sinh token cho từng lượt chạy / lần dừng
+  let activeToken = 0;   // token hợp lệ duy nhất; ghi của lượt cũ bị bỏ qua
+  let loopActive = false;
+  let loopGen = 0;       // thế hệ vòng lặp (vòng cũ không được xoá cờ của vòng mới)
+  let isAborted = false;
+  let stopReason = null;
+  let waiters = [];
+  let fetchAbort = null;
+
+  // ---------- Tiện ích chung ----------
+  function errText(err) {
+    if (err == null) return '';
+    if (typeof err === 'string') return err;
+    if (err && typeof err.message === 'string' && err.message) return err.message;
+    try { return String(err); } catch (e) { return 'Unknown error'; }
+  }
+  function makeErr(code, message) {
+    const e = new Error(message || code);
+    e.code = code;
+    return e;
+  }
+  function abortError() {
+    const e = new Error('aborted');
+    e.__abort = true;
+    return e;
+  }
+  function isAbortErr(e) { return !!(e && e.__abort); }
+  function alive(token) { return !isAborted && token === activeToken; }
+  function ensureAlive(token) { if (!alive(token)) throw abortError(); }
+
+  function sleep(ms, token) {
+    return new Promise(function (resolve) {
+      if (!alive(token)) { resolve(); return; }
+      let done = false;
+      const finish = function () {
+        if (done) return;
+        done = true;
+        clearTimeout(timer);
+        const i = waiters.indexOf(finish);
+        if (i !== -1) waiters.splice(i, 1);
+        resolve();
+      };
+      const timer = setTimeout(finish, Math.max(0, ms));
+      waiters.push(finish);
+    });
+  }
+  function wakeWaiters() {
+    const list = waiters.slice();
+    waiters = [];
+    for (const f of list) { try { f(); } catch (e) { /* bỏ qua */ } }
+  }
+  async function waitFor(token, fn, timeoutMs, intervalMs) {
+    const t0 = Date.now();
+    for (;;) {
+      ensureAlive(token);
+      let r = null;
+      try { r = fn(); } catch (e) { r = null; }
+      if (r) return r;
+      if (Date.now() - t0 >= timeoutMs) return null;
+      await sleep(intervalMs || POLL_MS, token);
+    }
+  }
+
+  // ---------- Storage: single-writer qua một chuỗi ghi tuần tự ----------
+  function defaultRuntime() {
+    return {
+      isRunning: false, ownerTabId: null, currentPromptId: null, startedAt: null, lastActionAt: null,
+      stats: { total: 0, done: 0, error: 0, pending: 0 }, lastStopReason: null
+    };
+  }
+  function normSettings(raw) {
+    const s = raw && typeof raw === 'object' ? raw : {};
+    const num = function (v, d) { const n = Number(v); return Number.isFinite(n) ? n : d; };
+    const chatMode = s.chatMode === 'current_chat' ? 'current_chat' : 'new_chat';
+    const minSec = Math.max(0, num(s.delayMinSec, 5));
+    const maxSec = Math.max(minSec, num(s.delayMaxSec, 10));
+    const mr = Math.min(10, Math.max(0, Math.trunc(num(s.maxRetries, 3))));
+    return {
+      delayMinSec: minSec,
+      delayMaxSec: maxSec,
+      maxRetries: mr,
+      chatMode: chatMode,
+      renameFile: s.renameFile !== false,
+      saveFolder: typeof s.saveFolder === 'string' && s.saveFolder.trim() ? s.saveFolder.trim() : 'gemini-auto',
+      aspectRatio: typeof s.aspectRatio === 'string' && s.aspectRatio ? s.aspectRatio : 'auto',
+      imageQuality: typeof s.imageQuality === 'string' && s.imageQuality ? s.imageQuality : 'auto',
+      language: typeof s.language === 'string' ? s.language : 'vi'
+    };
+  }
+  function computeStats(queue) {
+    const st = { total: queue.length, done: 0, error: 0, pending: 0 };
+    for (const it of queue) {
+      if (!it) continue;
+      if (it.status === 'done') st.done++;
+      else if (it.status === 'error' || it.status === 'error_final') st.error++;
+      else st.pending++;
+    }
+    return st;
+  }
+  function pushLog(logs, level, message) {
+    const arr = logs.slice();
+    arr.push({ ts: Date.now(), level: level || 'info', message: String(message) });
+    if (arr.length > MAX_LOGS) arr.splice(0, arr.length - MAX_LOGS);
+    return arr;
+  }
+  function enqueueWrite(task) {
+    const p = writeChain.then(task, task);
+    writeChain = p.then(noop, noop);
+    return p;
+  }
+  // commit(token, mutate): token = null → luôn ghi (dùng cho dừng); ngược lại bỏ qua nếu lượt đã cũ.
+  function commit(token, mutate) {
+    return enqueueWrite(async function () {
+      if (token !== null && token !== activeToken) return null;
+      const data = await chrome.storage.local.get(['queue', 'runtime', 'logs', 'settings']);
+      if (token !== null && token !== activeToken) return null;
+      const state = {
+        queue: Array.isArray(data.queue) ? data.queue.slice() : [],
+        runtime: Object.assign(defaultRuntime(), data.runtime && typeof data.runtime === 'object' ? data.runtime : {}),
+        logs: Array.isArray(data.logs) ? data.logs.slice() : [],
+        settings: normSettings(data.settings)
+      };
+      const out = mutate(state) || {};
+      const nextQueue = Array.isArray(out.queue) ? out.queue : state.queue;
+      const nextRuntime = out.runtime && typeof out.runtime === 'object' ? out.runtime : state.runtime;
+      nextRuntime.stats = computeStats(nextQueue);
+      let nextLogs = Array.isArray(out.logs) ? out.logs : state.logs;
+      if (out.log) nextLogs = pushLog(nextLogs, out.log.level, out.log.message);
+      if (Array.isArray(out.logsPush)) for (const l of out.logsPush) nextLogs = pushLog(nextLogs, l.level, l.message);
+      const payload = { queue: nextQueue, runtime: nextRuntime, logs: nextLogs };
+      if (out.stopSignal && typeof out.stopSignal === 'object') payload.stopSignal = out.stopSignal;
+      await chrome.storage.local.set(payload);
+      return { queue: nextQueue, runtime: nextRuntime, logs: nextLogs };
+    });
+  }
+  function readSnapshot() {
+    return enqueueWrite(function () {
+      return chrome.storage.local.get(['queue', 'settings']);
+    });
+  }
+  function patchItem(queue, id, fn) {
+    for (let i = 0; i < queue.length; i++) {
+      if (queue[i] && queue[i].id === id) {
+        const next = fn(queue[i], i);
+        if (next) queue[i] = next;
+        return next;
+      }
+    }
+    return null;
+  }
+
+  // ---------- DOM helpers ----------
+  function textOf(el) {
+    if (!el) return '';
+    if (typeof el.innerText === 'string') return el.innerText;
+    if (typeof el.textContent === 'string') return el.textContent;
+    return '';
+  }
+  function isVisibleEl(el) {
+    if (!el) return false;
+    if (typeof el.getBoundingClientRect !== 'function') return true;
+    let r = null;
+    try { r = el.getBoundingClientRect(); } catch (e) { return true; }
+    return r ? (r.width > 0 && r.height > 0) : true;
+  }
+  function insideUserQuery(el) {
+    try { return !!(el && typeof el.closest === 'function' && el.closest('user-query')); } catch (e) { return false; }
+  }
+  function isGoogleUserContentUrl(url) {
+    try {
+      const p = new URL(url);
+      const h = String(p.hostname || '').toLowerCase();
+      return p.protocol === 'https:' && (h === 'googleusercontent.com' || h.endsWith('.googleusercontent.com'));
+    } catch (e) { return false; }
+  }
+  function isAvatarSrc(src) {
+    const s = String(src || '');
+    return /\/a(-|\/)/.test(s) || /googleusercontent\.com\/a\//i.test(s);
+  }
+  function runHealthCheckSafe() {
+    if (S && typeof S.runHealthCheck === 'function') {
+      try {
+        const hc = S.runHealthCheck();
+        if (hc && typeof hc === 'object') return hc;
+      } catch (e) { /* rơi xuống dưới */ }
+    }
+    return { ok: false, missingKeys: ['selectors'], details: {} };
+  }
+
+  // ---------- Dừng (< 1s) ----------
+  function requestStop(reason) {
+    if (!loopActive || isAborted) return;
+    isAborted = true;
+    stopReason = reason || 'E_USER_STOPPED';
+    const token = ++runSeq;
+    activeToken = token;
+    loopActive = false;
+    loopGen++; // vòng cũ không còn quyền đụng cờ loopActive
+    if (fetchAbort) { try { fetchAbort.abort(); } catch (e) { /* bỏ qua */ } }
+    wakeWaiters();
+    const why = stopReason;
+    // token = null: vẫn ghi kể cả khi có START mới chen ngay sau (chuỗi tuần tự đảm bảo thứ tự).
+    commit(null, function (state) {
+      const curId = state.runtime.currentPromptId;
+      state.queue = state.queue.map(function (it) {
+        if (!it || it.status !== 'running') return it;
+        if (curId !== null && curId !== undefined && it.id !== curId) return it;
+        return U.transitionPromptState(it, 'USER_STOP', { errorMessage: 'Người dùng đã dừng hàng đợi' }, state.settings).item;
+      });
+      state.runtime.isRunning = false;
+      state.runtime.ownerTabId = null;
+      state.runtime.currentPromptId = null;
+      state.runtime.lastStopReason = why;
+      state.runtime.lastActionAt = Date.now();
+      return { log: { level: 'warn', message: '[' + why + '] Đã dừng hàng đợi' } };
+    }).catch(noop);
+  }
+
+  async function settleError(token, itemId, code, message, settings) {
+    const res = await commit(token, function (state) {
+      let next = null;
+      patchItem(state.queue, itemId, function (cur) {
+        next = U.transitionPromptState(cur, 'ERROR', { errorCode: code, errorMessage: message }, state.settings).item;
+        return next;
+      });
+      state.runtime.currentPromptId = null;
+      state.runtime.lastActionAt = Date.now();
+      const lvl = next && next.status === 'error_final' ? 'error' : 'warn';
+      return {
+        log: {
+          level: lvl,
+          message: '[' + code + '] prompt #' + (next ? next.index : '') + ': ' + message +
+            ' → ' + (next ? next.status : '?') + ' (retryCount=' + (next ? next.retryCount : '?') + ')'
+        }
+      };
+    });
+    if (!res) return 'stopped';
+    const it = res.queue.find(function (x) { return x && x.id === itemId; });
+    return it && it.status === 'error' ? 'retry' : 'final';
+  }
+
+  // Hết quota: prompt về pending, retryCount giữ nguyên, dừng cả hàng đợi (BR-06/BR-07).
+  async function settleQuota(token, itemId, message) {
+    const res = await commit(token, function (state) {
+      let next = null;
+      patchItem(state.queue, itemId, function (cur) {
+        next = U.transitionPromptState(cur, 'QUOTA_EXCEEDED', { errorMessage: message }, state.settings).item;
+        return next;
+      });
+      state.runtime.currentPromptId = null;
+      state.runtime.lastActionAt = Date.now();
+      return {
+        log: {
+          level: 'warn',
+          message: '[E_QUOTA_EXCEEDED] prompt #' + (next ? next.index : '') + ': ' + message +
+            ' → pending (retryCount=' + (next ? next.retryCount : '?') + '), dừng hàng đợi'
+        }
+      };
+    });
+    return res ? 'quota' : 'stopped';
+  }
+
+  // ---------- Chèn prompt ----------
+  function buildPromptText(prompt, settings) {
+    let text = String(prompt == null ? '' : prompt).replace(/\r\n?/g, '\n');
+    if (settings && settings.aspectRatio && settings.aspectRatio !== 'auto') {
+      text += '\n(Aspect ratio: ' + settings.aspectRatio + ')';
+    }
+    return text;
+  }
+  // Xoá sạch rồi chèn từng dòng thành block <p> (không ghi HTML thô; không dùng insertText để tránh Quill gửi sớm).
+  function fillInputBox(el, text) {
+    try { if (typeof el.focus === 'function') el.focus(); } catch (e) { /* bỏ qua */ }
+    try { el.replaceChildren(); } catch (e) { while (el.firstChild) el.removeChild(el.firstChild); }
+    const lines = String(text).split('\n');
+    const frag = document.createDocumentFragment();
+    for (const line of lines) {
+      const p = document.createElement('p');
+      if (line.length) p.textContent = line;
+      else p.appendChild(document.createElement('br'));
+      frag.appendChild(p);
+    }
+    el.replaceChildren(frag);
+    try {
+      el.dispatchEvent(new InputEvent('input', { bubbles: true, cancelable: false, inputType: 'insertText', data: text }));
+    } catch (e) {
+      el.dispatchEvent(new Event('input', { bubbles: true }));
+    }
+    return true;
+  }
+  async function doNewChat(token) {
+    const found = S ? S.findLogicalElement('newChatButton') : null;
+    const btn = found && found.el ? found.el : null;
+    if (!btn) return { ok: false, message: 'Không tìm thấy nút New Chat' };
+    try { btn.click(); } catch (e) { return { ok: false, message: 'Không bấm được nút New Chat: ' + errText(e) }; }
+    // Chờ New Chat xử lý xong (tránh điền prompt ngay trước khi SPA kịp xoá ô nhập).
+    await sleep(NEW_CHAT_SETTLE_MS, token);
+    ensureAlive(token);
+    const cleared = await waitFor(token, function () {
+      const turns = S.queryAllDeep('model-response', document).length;
+      const inpRes = S.findLogicalElement('inputBox');
+      const inp = inpRes && inpRes.el ? inpRes.el : null;
+      return (turns === 0 && inp && !textOf(inp).trim()) ? true : null;
+    }, NEW_CHAT_TIMEOUT_MS, 100);
+    if (cleared === null) {
+      await commit(token, function () {
+        return { log: { level: 'warn', message: 'New Chat chưa xoá sạch giao diện sau ' + NEW_CHAT_TIMEOUT_MS + 'ms, tiếp tục' } };
+      });
+    }
+    return { ok: true };
+  }
+
+  // ---------- Nhận diện kết quả / lỗi ----------
+  function imgIsValid(img) {
+    if (!img || insideUserQuery(img)) return false;
+    if (typeof img.getAttribute === 'function' && img.getAttribute('data-test-id') === 'uploaded-img') return false;
+    const cls = typeof img.className === 'string' ? img.className : '';
+    if (/(^|\s)avatar(\s|$)/.test(cls)) return false;
+    const src = typeof img.currentSrc === 'string' && img.currentSrc ? img.currentSrc
+      : (typeof img.getAttribute === 'function' ? (img.getAttribute('src') || '') : '');
+    if (!src) return false;
+    if (isAvatarSrc(src)) return false;
+    return img.complete === true && Number(img.naturalWidth) >= 256 && Number(img.naturalHeight) >= 256;
+  }
+  function canvasState(cv) {
+    if (!cv || insideUserQuery(cv)) return { ok: false };
+    const w = Number(cv.width) || 0;
+    const h = Number(cv.height) || 0;
+    if (w < 256 || h < 256) return { ok: false };
+    let ctx = null;
+    try { ctx = cv.getContext('2d'); } catch (e) { return { ok: false, tainted: true }; }
+    if (!ctx) return { ok: false, tainted: true };
+    let data = null;
+    try { data = ctx.getImageData(0, 0, w, h).data; } catch (e) { return { ok: false, tainted: true }; }
+    for (let i = 3; i < data.length; i += 4 * 8) if (data[i] !== 0) return { ok: true };
+    for (let i = 3; i < data.length; i += 4) if (data[i] !== 0) return { ok: true };
+    return { ok: false };
+  }
+  function detectCssBackground(last) {
+    let els = [];
+    try { els = Array.from(last.querySelectorAll('*')); } catch (e) { els = []; }
+    for (const el of els) {
+      if (insideUserQuery(el)) continue;
+      const tag = String(el.tagName || '').toLowerCase();
+      if (tag !== 'div' && tag.indexOf('-') === -1) continue;
+      let r = null;
+      try { r = el.getBoundingClientRect(); } catch (e) { continue; }
+      if (!r || r.width < 256 || r.height < 256) continue;
+      let bg = '';
+      try { bg = window.getComputedStyle(el).backgroundImage || ''; } catch (e) { bg = ''; }
+      if (!bg || bg === 'none') continue;
+      const m = bg.match(/url\(["']?([^"')]+)["']?\)/i);
+      if (!m) continue;
+      const u = m[1];
+      if (/^blob:/i.test(u) || isGoogleUserContentUrl(u)) return { type: 'css-bg', el: el, src: u };
+    }
+    return null;
+  }
+  function hasNativeDownloadControls(last) {
+    const G = (S && S.GEMINI_SELECTORS) || {};
+    const sels = [].concat(G.downloadButton || [], G.imageOverflowMenuButton || []);
+    for (const sel of sels) {
+      for (const el of S.queryAllDeep(sel, last)) {
+        if (el && !insideUserQuery(el) && isVisibleEl(el)) return true;
+      }
+    }
+    return false;
+  }
+  function isResponseComplete(last) {
+    if (!last || !S) return false;
+    for (const b of S.queryAllDeep('[aria-busy="true"]', last)) { if (b) return false; }
+    const sels = (S.GEMINI_SELECTORS && S.GEMINI_SELECTORS.responseComplete) || [];
+    for (const sel of sels) {
+      for (const el of S.queryAllDeep(sel, last)) {
+        if (insideUserQuery(el)) continue;
+        if (isVisibleEl(el)) return true;
+      }
+    }
+    return false;
+  }
+  // detectVisualAsset: ưu tiên img > canvas > css-bg > native-download-only; chỉ trong model-response mới.
+  function detectVisualAsset(last) {
+    if (!last || !S) return null;
+    const imgSeen = new Set();
+    const imgList = [];
+    const preferred = ['generated-image single-image img.image.loaded', 'generated-image single-image img.image'];
+    for (const sel of preferred) {
+      for (const im of S.queryAllDeep(sel, last)) if (!imgSeen.has(im)) { imgSeen.add(im); imgList.push(im); }
+    }
+    for (const im of S.queryAllDeep('img', last)) if (!imgSeen.has(im)) { imgSeen.add(im); imgList.push(im); }
+    for (const im of imgList) {
+      if (!imgIsValid(im)) continue;
+      const src = typeof im.currentSrc === 'string' && im.currentSrc ? im.currentSrc
+        : (typeof im.getAttribute === 'function' ? (im.getAttribute('src') || '') : '');
+      if (/^blob:/i.test(src) || /^data:image\//i.test(src) || isGoogleUserContentUrl(src)) {
+        return { type: 'img', el: im, src: src, width: im.naturalWidth, height: im.naturalHeight };
+      }
+    }
+    let taintedCanvas = null;
+    for (const cv of S.queryAllDeep('canvas', last)) {
+      const st = canvasState(cv);
+      if (st.ok) return { type: 'canvas', el: cv, width: cv.width, height: cv.height };
+      if (st.tainted && !taintedCanvas) taintedCanvas = cv;
+    }
+    const bg = detectCssBackground(last);
+    if (bg) return bg;
+    if (taintedCanvas) return { type: 'canvas-tainted', el: taintedCanvas };
+    if (isResponseComplete(last) && hasNativeDownloadControls(last)) return { type: 'native-download-only', el: last };
+    return null;
+  }
+  // Quét quota/rate limit: chỉ model-response MỚI (index >= baseline) + disclaimers cùng lượt + alert MỚI.
+  function scanResponseError(preAlerts, baseline) {
+    const parts = S.collectQuotaElements(document);
+    const texts = [];
+    const last = parts.lastResponseEl;
+    const allTurns = S.queryAllDeep('model-response', document);
+    const idx = last ? allTurns.indexOf(last) : -1;
+    if (last && idx >= baseline) {
+      texts.push({ text: textOf(last), soft: true });
+      for (const d of parts.disclaimers || []) texts.push({ text: textOf(d), soft: true });
+    }
+    for (const a of parts.alerts || []) {
+      const t = textOf(a);
+      if (preAlerts && preAlerts.has(a) && preAlerts.get(a) === t) continue; // alert có sẵn từ trước khi gửi
+      texts.push({ text: t, soft: false });
+    }
+    let rateHit = null;
+    // soft = nằm trong câu trả lời: có thể chỉ là Gemini nhắc lại prompt, monitorResponse sẽ xét thêm.
+    for (const entry of texts) {
+      const t = entry.text;
+      if (!t) continue;
+      const type = U.detectResponseErrorType(t);
+      if (type === 'E_QUOTA_EXCEEDED') return { code: 'E_QUOTA_EXCEEDED', soft: entry.soft, message: t.replace(/\s+/g, ' ').trim().slice(0, 200) };
+      if (type === 'E_RATE_LIMITED' && !rateHit) rateHit = { code: 'E_RATE_LIMITED', soft: entry.soft, message: t.replace(/\s+/g, ' ').trim().slice(0, 200) };
+    }
+    return rateHit;
+  }
+  function monitorResponse(token, ctx) {
+    const t0 = Date.now();
+    let completeSince = null;
+    let softSince = null;
+    return (async function () {
+      for (;;) {
+        if (!alive(token)) return { kind: 'stopped' };
+        const now = Date.now();
+        const allTurns = S.queryAllDeep('model-response', document);
+        const newTurns = allTurns.slice(ctx.baselineTurnCount);
+        const lastNew = newTurns.length ? newTurns[newTurns.length - 1] : null;
+
+        // Có ảnh thì luôn lấy ảnh, kể cả khi câu trả lời nhắc tới chữ giống thông báo quota.
+        const visual = lastNew ? detectVisualAsset(lastNew) : null;
+        if (visual) return { kind: 'visual', visual: visual };
+        // Khung ảnh đã xuất hiện nhưng ảnh chưa xong: chờ tiếp tới timeout, không kết luận sớm.
+        const rendering = !!lastNew && S.queryAllDeep('generated-image, .loader', lastNew).length > 0;
+        const complete = !!lastNew && isResponseComplete(lastNew);
+
+        const err = scanResponseError(ctx.preAlerts, ctx.baselineTurnCount);
+        if (err && err.soft && !rendering) { if (softSince === null) softSince = now; } else softSince = null;
+        if (err && (!err.soft || (!rendering && (complete || now - softSince >= SOFT_ERROR_MS)))) {
+          return { kind: 'error', code: err.code, message: err.message };
+        }
+
+        if (lastNew) {
+          if (complete && !rendering) {
+            if (completeSince === null) completeSince = now;
+            else if (now - completeSince >= NO_IMAGE_GRACE_MS) {
+              return { kind: 'error', code: 'E_NO_IMAGE_RETURNED', message: 'Gemini đã trả lời xong nhưng không có ảnh' };
+            }
+          } else {
+            completeSince = null;
+          }
+        }
+        if (now - t0 >= IMAGE_TIMEOUT_MS) {
+          return { kind: 'error', code: 'E_IMAGE_TIMEOUT', message: 'Quá ' + IMAGE_TIMEOUT_MS + 'ms không có ảnh hợp lệ' };
+        }
+        await sleep(POLL_MS, token);
+      }
+    })();
+  }
+
+  // ---------- Tải ảnh: chỉ Bậc 1 và Bậc 2 trong MỘT hàm saveVisual ----------
+  function sendRuntimeMessage(msg) {
+    return new Promise(function (resolve, reject) {
+      try {
+        const p = chrome.runtime.sendMessage(msg);
+        if (p && typeof p.then === 'function') p.then(resolve, reject);
+        else resolve(p);
+      } catch (e) { reject(e); }
+    });
+  }
+  function fetchBlobNow(url, token) {
+    let lastErr = '';
+    return (async function () {
+      for (let i = 0; i <= DOWNLOAD_RETRIES; i++) {
+        if (!alive(token)) return { aborted: true };
+        try {
+          const opts = fetchAbort && fetchAbort.signal ? { signal: fetchAbort.signal } : undefined;
+          const res = await fetch(url, opts);
+          if (!res || !res.ok) throw new Error('HTTP ' + (res ? res.status : '?'));
+          const blob = await res.blob();
+          if (!alive(token)) return { aborted: true };
+          if (!blob || !blob.size) throw new Error('Blob rỗng');
+          return { blob: blob };
+        } catch (e) {
+          if (!alive(token)) return { aborted: true };
+          lastErr = errText(e);
+        }
+      }
+      return { error: lastErr || 'fetch blob thất bại' };
+    })();
+  }
+  function blobToDataUrl(blob) {
+    return new Promise(function (resolve) {
+      try {
+        const fr = new FileReader();
+        fr.onload = function () { resolve(typeof fr.result === 'string' ? fr.result : null); };
+        fr.onerror = function () { resolve(null); };
+        fr.onabort = function () { resolve(null); };
+        fr.readAsDataURL(blob);
+      } catch (e) { resolve(null); }
+    });
+  }
+  function canvasToBlob(cv) {
+    return new Promise(function (resolve) {
+      if (!cv || typeof cv.toBlob !== 'function') { resolve({ error: 'canvas.toBlob không khả dụng' }); return; }
+      try {
+        cv.toBlob(function (blob) {
+          if (blob) resolve({ blob: blob });
+          else resolve({ tainted: true, error: 'canvas.toBlob trả về null (tainted)' });
+        }, 'image/png');
+      } catch (e) {
+        resolve({ tainted: true, error: errText(e) });
+      }
+    });
+  }
+  // Tải lại chính URL/dataURL đó tối đa 2 lần nếu background báo lỗi; không gửi lại prompt.
+  async function downloadWithRetry(url, common, token) {
+    let lastErr = '';
+    for (let attempt = 0; attempt <= DOWNLOAD_RETRIES; attempt++) {
+      if (!alive(token)) return { aborted: true };
+      let res = null;
+      try {
+        res = await sendRuntimeMessage(Object.assign({ type: 'DOWNLOAD_IMAGE', url: url }, common));
+      } catch (e) {
+        res = { ok: false, error: errText(e) };
+      }
+      if (!alive(token)) return { aborted: true };
+      if (res && res.ok === true) {
+        return { ok: true, finalFilename: res.finalFilename || null, deduplicated: res.deduplicated === true };
+      }
+      lastErr = res && (res.error || res.errorCode) ? String(res.error || res.errorCode) : 'DOWNLOAD_IMAGE thất bại';
+      await commit(token, function () {
+        return { log: { level: 'warn', message: 'Tải ảnh lỗi lần ' + (attempt + 1) + '/' + (DOWNLOAD_RETRIES + 1) + ': ' + lastErr } };
+      });
+      if (!alive(token)) return { aborted: true };
+      if (attempt < DOWNLOAD_RETRIES) await sleep(300, token);
+    }
+    return { ok: false, errorCode: 'E_DOWNLOAD_FAIL', errorMessage: lastErr };
+  }
+  async function saveVisual(visual, ctx) {
+    const token = ctx.token;
+    const item = ctx.item;
+    const settings = ctx.settings;
+    const common = {
+      promptId: item.id,
+      attemptKey: ctx.attemptKey,
+      baseFilename: U.sanitizeFilename(item.prompt, item.index),
+      index: item.index,
+      saveFolder: settings.saveFolder || 'gemini-auto',
+      renameFile: settings.renameFile !== false
+    };
+    const fail = async function (message, logNote) {
+      const full = '[E_DOWNLOAD_FAIL] ' + message + (logNote ? ' — ' + logNote : '') + ' (prompt #' + item.index + ')';
+      await commit(token, function () { return { log: { level: 'error', message: full } }; });
+      return { ok: false, errorCode: 'E_DOWNLOAD_FAIL', errorMessage: message };
+    };
+    try {
+      if (visual.type === 'img' || visual.type === 'css-bg') {
+        const src = String(visual.src || '');
+        if (/^data:image\//i.test(src)) {
+          // Bậc 2: đã là data URL
+          return await downloadWithRetry(src, common, token);
+        }
+        if (isGoogleUserContentUrl(src)) {
+          // Bậc 1: URL https://*.googleusercontent.com
+          return await downloadWithRetry(src, common, token);
+        }
+        if (/^blob:/i.test(src)) {
+          // Bậc 2: fetch blob NGAY khi ảnh sẵn sàng (SPA sẽ revoke blob khi New Chat)
+          const fetched = await fetchBlobNow(src, token);
+          if (fetched.aborted) return { aborted: true };
+          if (!fetched.blob) return await fail('Không đọc được Blob từ ' + src.slice(0, 60) + ': ' + fetched.error);
+          const size = fetched.blob.size;
+          if (size > MAX_HARD_BYTES) return await fail('Image size exceeds 15MB safety limit (' + size + ' bytes)');
+          if (size > MAX_DATA_URL_BYTES) {
+            return await fail('Ảnh blob ' + size + ' bytes > 1.4MB: cần Bậc 3/4', 'blob lớn thuộc Bậc 3/4 (P4b chưa triển khai)');
+          }
+          const dataUrl = await blobToDataUrl(fetched.blob);
+          if (!alive(token)) return { aborted: true };
+          if (!dataUrl) return await fail('Không chuyển được Blob sang dataURL');
+          return await downloadWithRetry(dataUrl, common, token);
+        }
+        return await fail('Nguồn ảnh không hỗ trợ: ' + src.slice(0, 80), 'cần Bậc 3/4');
+      }
+      if (visual.type === 'canvas') {
+        const conv = await canvasToBlob(visual.el);
+        if (!alive(token)) return { aborted: true };
+        if (conv.tainted || !conv.blob) {
+          return await fail('Canvas không đọc được (' + (conv.error || 'tainted') + ')', 'canvas tainted thuộc Bậc 3 (P4b chưa triển khai)');
+        }
+        const size = conv.blob.size;
+        if (size > MAX_HARD_BYTES) return await fail('Image size exceeds 15MB safety limit (' + size + ' bytes)');
+        if (size > MAX_DATA_URL_BYTES) {
+          return await fail('Ảnh canvas ' + size + ' bytes > 1.4MB: cần Bậc 3/4', 'blob lớn thuộc Bậc 3/4 (P4b chưa triển khai)');
+        }
+        const dataUrl = await blobToDataUrl(conv.blob);
+        if (!alive(token)) return { aborted: true };
+        if (!dataUrl) return await fail('Không chuyển được Blob canvas sang dataURL');
+        return await downloadWithRetry(dataUrl, common, token);
+      }
+      if (visual.type === 'canvas-tainted') {
+        return await fail('Canvas bị tainted (SecurityError)', 'tainted canvas thuộc Bậc 3 (P4b chưa triển khai)');
+      }
+      // native-download-only → Bậc 3/4
+      return await fail('Chỉ thấy khối media + nút Download gốc / overflow menu', 'native-download-only thuộc Bậc 3/4 (P4b chưa triển khai)');
+    } catch (e) {
+      if (isAbortErr(e) || !alive(token)) return { aborted: true };
+      return await fail(errText(e));
+    }
+  }
+
+  // ---------- Một lượt chạy cho một prompt ----------
+  async function runAttempt(token, itemId, settings) {
+    const started = await commit(token, function (state) {
+      let it = null;
+      patchItem(state.queue, itemId, function (cur) {
+        const next = U.transitionPromptState(cur, 'START', {}, state.settings).item;
+        next.phase = 'NAVIGATING_NEW_CHAT';
+        it = next;
+        return next;
+      });
+      if (!it) return { log: { level: 'warn', message: 'Không tìm thấy prompt trong hàng đợi: ' + itemId } };
+      state.runtime.currentPromptId = it.id;
+      state.runtime.lastActionAt = Date.now();
+      return { log: { level: 'info', message: 'Bắt đầu prompt #' + it.index + ' (lần thử ' + it.retryCount + ', ' + it.attemptKey + ')' } };
+    });
+    if (!started) return 'stopped';
+    const item = started.queue.find(function (x) { return x && x.id === itemId; });
+    if (!item) return 'final';
+    const attemptKey = item.attemptKey || (item.id + ':r' + (item.retryCount || 0));
+    const promptText = typeof item.prompt === 'string' ? item.prompt : '';
+
+    try {
+      ensureAlive(token);
+      // 1) New Chat
+      if (settings.chatMode !== 'current_chat') {
+        const nc = await doNewChat(token);
+        ensureAlive(token);
+        if (!nc.ok) throw makeErr('E_SELECTOR_MISSING', nc.message || 'Không tìm thấy nút New Chat');
+      }
+      // 2) INPUT_READY + điền prompt
+      await commit(token, function (state) {
+        patchItem(state.queue, itemId, function (cur) { return Object.assign({}, cur, { phase: 'INPUT_READY' }); });
+        state.runtime.lastActionAt = Date.now();
+        return { log: { level: 'info', message: 'Điền prompt #' + item.index } };
+      });
+      ensureAlive(token);
+      const textToSend = buildPromptText(promptText, settings);
+      const inputRes = S.findLogicalElement('inputBox');
+      const inputBox = inputRes && inputRes.el ? inputRes.el : null;
+      if (!inputBox) throw makeErr('E_INPUT_FAIL', 'Không tìm thấy ô nhập prompt (inputBox)');
+      fillInputBox(inputBox, textToSend);
+      ensureAlive(token);
+      const sendBtn = await waitFor(token, function () {
+        const b = S.findLogicalElement('sendButton').el;
+        return b && S.isSendReady(b) ? b : null;
+      }, SEND_READY_TIMEOUT_MS, SEND_READY_POLL_MS);
+      ensureAlive(token);
+      if (!sendBtn) throw makeErr('E_SEND_FAIL', 'Nút Send không sẵn sàng sau khi điền prompt');
+
+      // 3) baseline + alert có sẵn trước khi gửi
+      const baselineTurnCount = S.queryAllDeep('model-response', document).length;
+      const preAlerts = new Map();
+      for (const a of S.queryAllDeep('[role="alert"], mat-snack-bar-container', document)) preAlerts.set(a, textOf(a));
+
+      // 4) Ghi submittedAt + phase SUBMITTED + lastActionAt XONG vào storage TRƯỚC khi click Send
+      const submittedAt = Date.now();
+      const sub = await commit(token, function (state) {
+        patchItem(state.queue, itemId, function (cur) { return Object.assign({}, cur, { phase: 'SUBMITTED', submittedAt: submittedAt }); });
+        state.runtime.lastActionAt = submittedAt;
+        return null;
+      });
+      if (!sub) return 'stopped';
+      ensureAlive(token);
+      const btnToClick = S.findLogicalElement('sendButton').el;
+      if (!btnToClick || !S.isSendReady(btnToClick)) throw makeErr('E_SEND_FAIL', 'Nút Send không sẵn sàng ngay trước khi bấm');
+      btnToClick.click();
+
+      // 5) Theo dõi DOM
+      const mon = await monitorResponse(token, { baselineTurnCount: baselineTurnCount, preAlerts: preAlerts, submittedAt: submittedAt });
+      if (mon.kind === 'stopped') return 'stopped';
+      if (mon.kind === 'error') {
+        if (mon.code === 'E_QUOTA_EXCEEDED') return await settleQuota(token, itemId, mon.message);
+        return await settleError(token, itemId, mon.code, mon.message, settings);
+      }
+
+      // 6) DOWNLOADING → saveVisual
+      await commit(token, function (state) {
+        patchItem(state.queue, itemId, function (cur) { return Object.assign({}, cur, { phase: 'DOWNLOADING' }); });
+        state.runtime.lastActionAt = Date.now();
+        return { log: { level: 'info', message: 'Đã thấy ảnh (' + mon.visual.type + '), bắt đầu tải cho prompt #' + item.index } };
+      });
+      ensureAlive(token);
+      const saved = await saveVisual(mon.visual, { token: token, item: item, attemptKey: attemptKey, settings: settings });
+      if (saved.aborted || !alive(token)) return 'stopped';
+      if (saved.ok) {
+        const doneRes = await commit(token, function (state) {
+          patchItem(state.queue, itemId, function (cur) {
+            return U.transitionPromptState(cur, 'SUCCESS', { finalFilename: saved.finalFilename, attemptKey: attemptKey }, state.settings).item;
+          });
+          state.runtime.currentPromptId = null;
+          state.runtime.lastActionAt = Date.now();
+          return {
+            log: {
+              level: 'info',
+              message: 'Đã tải xong ' + (saved.finalFilename || '(không rõ tên)') + (saved.deduplicated ? ' (dedup)' : '') + ' cho prompt #' + item.index
+            }
+          };
+        });
+        return doneRes ? 'done' : 'stopped';
+      }
+      // E_DOWNLOAD_FAIL → error_final ngay (Mục 0.7), không gửi lại prompt
+      return await settleError(token, itemId, 'E_DOWNLOAD_FAIL', saved.errorMessage || 'Tải ảnh thất bại', settings);
+    } catch (err) {
+      if (isAbortErr(err) || !alive(token)) return 'stopped';
+      const code = (err && err.code) || 'E_INPUT_FAIL';
+      const message = err && err.message ? err.message : errText(err);
+      if (code === 'E_SELECTOR_MISSING') { // giao diện đã đổi: dừng cả hàng đợi thay vì đốt hết prompt
+        const res = await commit(token, function (state) {
+          patchItem(state.queue, itemId, function (cur) {
+            const next = U.transitionPromptState(cur, 'USER_STOP', { errorMessage: message }, state.settings).item;
+            next.errorCode = code;
+            return next;
+          });
+          return { log: { level: 'error', message: '[' + code + '] ' + message } };
+        });
+        return res ? 'selector' : 'stopped';
+      }
+      return await settleError(token, itemId, code, message, settings);
+    }
+  }
+
+  async function finishQueue(token, reasonCode) {
+    return commit(token, function (state) {
+      state.runtime.isRunning = false;
+      state.runtime.ownerTabId = null;
+      state.runtime.currentPromptId = null;
+      state.runtime.lastStopReason = reasonCode || null;
+      state.runtime.lastActionAt = Date.now();
+      return {
+        log: {
+          level: reasonCode ? 'warn' : 'info',
+          message: reasonCode ? '[' + reasonCode + '] Dừng hàng đợi' : 'Hoàn tất hàng đợi'
+        }
+      };
+    });
+  }
+
+  function randomDelayMs(settings) {
+    const min = Math.round((Number(settings.delayMinSec) || 0) * 1000);
+    const max = Math.round((Number(settings.delayMaxSec) || 0) * 1000);
+    if (!(max > min)) return Math.max(0, min);
+    return Math.round(min + Math.random() * (max - min));
+  }
+
+  async function runLoop(token, gen) {
+    try {
+      const tabId = await (async function () {
+        try {
+          const res = await sendRuntimeMessage({ type: 'GET_TAB_ID' });
+          if (res && typeof res.tabId === 'number') return res.tabId;
+        } catch (e) { /* bỏ qua */ }
+        return null;
+      })();
+      ensureAlive(token);
+      myTabId = tabId;
+      if (typeof myTabId !== 'number') {
+        await commit(token, function (state) {
+          state.runtime.isRunning = false;
+          state.runtime.ownerTabId = null;
+          state.runtime.currentPromptId = null;
+          state.runtime.lastStopReason = 'E_NO_GEMINI_TAB';
+          state.runtime.lastActionAt = Date.now();
+          return { log: { level: 'error', message: '[E_NO_GEMINI_TAB] Không lấy được tabId của tab Gemini' } };
+        });
+        return;
+      }
+      // Tab khác đang chạy (còn hoạt động) thì không giành: chỉ một tab được ghi queue/runtime (Mục 7.2).
+      const cur = (await chrome.storage.local.get('runtime')).runtime;
+      ensureAlive(token);
+      if (cur && cur.isRunning === true && typeof cur.ownerTabId === 'number' && cur.ownerTabId !== myTabId &&
+          Date.now() - (Number(cur.lastActionAt) || 0) <= STALE_OWNER_MS) {
+        console.warn('[Gemini Auto Image] Hàng đợi đang chạy ở tab khác, bỏ qua START_QUEUE');
+        return;
+      }
+      // Ghi isRunning + ownerTabId (content.js tự ghi theo Mục 0.7 #8) và reset stopSignal cũ.
+      const init = await commit(token, function (state) {
+        const now = Date.now();
+        state.runtime.isRunning = true;
+        state.runtime.ownerTabId = myTabId;
+        state.runtime.currentPromptId = null;
+        state.runtime.startedAt = now;
+        state.runtime.lastActionAt = now;
+        state.runtime.lastStopReason = null;
+        return { log: { level: 'info', message: 'Bắt đầu xử lý hàng đợi' }, stopSignal: { requested: false, ts: null } };
+      });
+      if (!init) return;
+      // Health check bắt buộc trước khi chạy (BR-13)
+      const hc = runHealthCheckSafe();
+      if (!hc.ok) {
+        const missing = Array.isArray(hc.missingKeys) ? hc.missingKeys.join(', ') : '';
+        await commit(token, function (state) {
+          state.runtime.isRunning = false;
+          state.runtime.ownerTabId = null;
+          state.runtime.currentPromptId = null;
+          state.runtime.lastStopReason = 'E_SELECTOR_MISSING';
+          state.runtime.lastActionAt = Date.now();
+          return { log: { level: 'error', message: '[E_SELECTOR_MISSING] Health check thất bại, thiếu selector: ' + missing } };
+        });
+        return;
+      }
+      await commit(token, function () { return { log: { level: 'info', message: 'Health check passed' } }; });
+      ensureAlive(token);
+
+      let needDelay = false;
+      for (;;) {
+        ensureAlive(token);
+        const snap = await readSnapshot();
+        ensureAlive(token);
+        const queue = Array.isArray(snap.queue) ? snap.queue : [];
+        const settings = normSettings(snap.settings);
+        const item = queue.find(function (it) { return it && (it.status === 'pending' || it.status === 'error'); });
+        if (!item) break;
+        if (item.status === 'error') {
+          const rc = Math.max(1, Math.trunc(Number(item.retryCount) || 1));
+          const ms = BACKOFF_BASE_MS * Math.pow(2, rc - 1);
+          await commit(token, function (state) {
+            state.runtime.lastActionAt = Date.now();
+            return { log: { level: 'info', message: 'Chờ backoff ' + ms + 'ms trước khi thử lại prompt #' + (item.index || '') } };
+          });
+          ensureAlive(token);
+          await sleep(ms, token);
+          ensureAlive(token);
+          needDelay = false;
+        } else if (needDelay) {
+          const ms = randomDelayMs(settings);
+          await commit(token, function (state) {
+            state.runtime.lastActionAt = Date.now();
+            return { log: { level: 'info', message: 'Chờ ngẫu nhiên ' + ms + 'ms trước prompt kế tiếp' } };
+          });
+          ensureAlive(token);
+          await sleep(ms, token);
+          ensureAlive(token);
+          needDelay = false;
+        }
+        const outcome = await runAttempt(token, item.id, settings);
+        if (outcome === 'stopped' || !alive(token)) return;
+        if (outcome === 'selector') { await finishQueue(token, 'E_SELECTOR_MISSING'); return; }
+        if (outcome === 'quota') { await finishQueue(token, 'E_QUOTA_EXCEEDED'); return; }
+        needDelay = true;
+      }
+      await finishQueue(token, null);
+    } catch (err) {
+      if (isAbortErr(err) || !alive(token)) return; // đã dừng: requestStop lo phần ghi storage
+      await commit(token, function (state) {
+        state.queue = state.queue.map(function (it) {
+          if (!it || it.status !== 'running') return it;
+          return U.transitionPromptState(it, 'ERROR', { errorCode: 'E_INPUT_FAIL', errorMessage: errText(err) }, state.settings).item;
+        });
+        state.runtime.isRunning = false;
+        state.runtime.ownerTabId = null;
+        state.runtime.currentPromptId = null;
+        state.runtime.lastStopReason = 'E_INPUT_FAIL';
+        state.runtime.lastActionAt = Date.now();
+        return { log: { level: 'error', message: '[E_INPUT_FAIL] Lỗi không mong đợi trong vòng lặp: ' + errText(err) } };
+      }).catch(noop);
+    } finally {
+      if (gen === loopGen) loopActive = false;
+    }
+  }
+
+  function handleStartQueue() {
+    if (loopActive) return false; // gọi lần hai khi đang chạy: không tạo vòng lặp thứ hai
+    loopActive = true;
+    isAborted = false;
+    stopReason = null;
+    const gen = ++loopGen;
+    const token = ++runSeq;
+    activeToken = token;
+    try { fetchAbort = new AbortController(); } catch (e) { fetchAbort = null; }
+    runLoop(token, gen).catch(noop);
+    return true;
+  }
+
+  // ---------- Message + storage listeners ----------
+  if (typeof chrome !== 'undefined' && chrome.runtime && chrome.runtime.onMessage) {
+    chrome.runtime.onMessage.addListener(function (msg, sender, sendResponse) {
+      if (!msg || typeof msg !== 'object' || typeof msg.type !== 'string') return false;
+      const respond = function (p) { try { sendResponse(p); } catch (e) { /* kênh đóng */ } };
+      switch (msg.type) {
+        case 'PING_GEMINI_TAB':
+          respond({ type: 'STATUS_RESPONSE', ok: true, isRunning: loopActive, missingKeys: [], errorCode: null, message: 'Gemini tab sẵn sàng' });
+          return false;
+        case 'HEALTH_CHECK': {
+          const hc = runHealthCheckSafe();
+          const missing = Array.isArray(hc.missingKeys) ? hc.missingKeys : [];
+          respond({
+            type: 'STATUS_RESPONSE',
+            ok: !!hc.ok,
+            isRunning: loopActive,
+            missingKeys: missing,
+            details: hc.details || {},
+            errorCode: hc.ok ? null : 'E_SELECTOR_MISSING',
+            message: hc.ok ? 'Health check passed' : ('Thiếu selector: ' + missing.join(', '))
+          });
+          return false;
+        }
+        case 'START_QUEUE': {
+          const started = handleStartQueue();
+          respond({
+            type: 'STATUS_RESPONSE', ok: true, isRunning: true, missingKeys: [], errorCode: null,
+            message: started ? 'Đã bắt đầu hàng đợi' : 'Hàng đợi đang chạy'
+          });
+          return false;
+        }
+        case 'STOP_QUEUE': {
+          requestStop('E_USER_STOPPED');
+          respond({ type: 'STATUS_RESPONSE', ok: true, isRunning: loopActive, missingKeys: [], errorCode: null, message: 'Đã yêu cầu dừng (< 1s)' });
+          return false;
+        }
+        default:
+          return false;
+      }
+    });
+  }
+  if (typeof chrome !== 'undefined' && chrome.storage && chrome.storage.onChanged) {
+    chrome.storage.onChanged.addListener(function (changes, area) {
+      if (area !== 'local' || !changes || !changes.stopSignal) return;
+      const nv = changes.stopSignal.newValue;
+      if (nv && nv.requested === true) requestStop('E_USER_STOPPED');
+    });
+  }
 })();
