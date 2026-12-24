@@ -1,0 +1,27 @@
+{
+  "manifest_version": 3,
+  "name": "Gemini Auto Image (Personal)",
+  "version": "0.1.0",
+  "description": "Tu dong tao anh hang loat tren Gemini - Cuc bo, bao mat.",
+  "permissions": ["storage", "downloads"],
+  "host_permissions": ["https://gemini.google.com/*"],
+  "background": {
+    "service_worker": "background.js"
+  },
+  "content_scripts": [
+    {
+      "matches": ["https://gemini.google.com/*"],
+      "js": ["utils.js", "selectors.js", "content.js"],
+      "run_at": "document_idle"
+    }
+  ],
+  "action": {
+    "default_popup": "popup.html",
+    "default_title": "Gemini Auto Image"
+  },
+  "icons": {
+    "16": "icons/icon16.png",
+    "48": "icons/icon48.png",
+    "128": "icons/icon128.png"
+  }
+}

@@ -17,7 +17,7 @@
 ### 2.1. Cấu trúc Repo 2 tầng
 ```text
 gemini-extension/
-├── extension/              # Thư mục DUY NHẤT dùng để "Load unpacked" (< 100KB, đúng 9 mục)
+├── extension/              # Thư mục DUY NHẤT dùng để "Load unpacked" (< 200KB, đúng 9 mục)
 │   ├── manifest.json
 │   ├── utils.js
 │   ├── selectors.js
@@ -166,13 +166,13 @@ else
   pass "Không có file .md hoặc test lọt vào extension/"
 fi
 
-# 3. Kiểm tra dung lượng extension/ < 100KB
+# 3. Kiểm tra dung lượng extension/ < 200KB
 if [ -d extension ]; then
   SIZE_KB=$(du -sk extension | awk '{print $1}')
-  if [ "$SIZE_KB" -lt 100 ]; then
-    pass "Dung lượng extension/: ${SIZE_KB}KB (< 100KB)"
+  if [ "$SIZE_KB" -lt 200 ]; then
+    pass "Dung lượng extension/: ${SIZE_KB}KB (< 200KB)"
   else
-    fail "Dung lượng extension/ quá lớn: ${SIZE_KB}KB (>= 100KB)"
+    fail "Dung lượng extension/ quá lớn: ${SIZE_KB}KB (>= 200KB)"
   fi
 fi
 
@@ -281,14 +281,14 @@ if ($Leaked) {
   Pass "Khong co file .md hoac test lot vao extension/"
 }
 
-# 3. Kiem tra dung luong extension/ < 100KB
+# 3. Kiem tra dung luong extension/ < 200KB
 if (Test-Path "extension") {
   $TotalBytes = (Get-ChildItem -Path "extension" -Recurse -File | Measure-Object -Property Length -Sum).Sum
   $SizeKB = [math]::Ceiling($TotalBytes / 1024)
-  if ($SizeKB -lt 100) {
-    Pass "Dung luong extension/: ${SizeKB}KB (< 100KB)"
+  if ($SizeKB -lt 200) {
+    Pass "Dung luong extension/: ${SizeKB}KB (< 200KB)"
   } else {
-    Fail "Dung luong extension/ qua lon: ${SizeKB}KB (>= 100KB)"
+    Fail "Dung luong extension/ qua lon: ${SizeKB}KB (>= 200KB)"
   }
 }
 

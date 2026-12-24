@@ -14,7 +14,7 @@
 ## 0.1. Cấu trúc Repo 2 tầng (Phản biện 4)
 ```text
 gemini-extension/
-├── extension/              # Thư mục DUY NHẤT dùng để "Load unpacked" (< 100KB, đúng 9 mục)
+├── extension/              # Thư mục DUY NHẤT dùng để "Load unpacked" (< 200KB, đúng 9 mục)
 │   ├── manifest.json
 │   ├── utils.js
 │   ├── selectors.js
@@ -86,6 +86,17 @@ gemini-extension/
 9. `E_USER_STOPPED`
 10. `E_PAGE_RELOADED_AFTER_SUBMIT`
 11. `E_NO_IMAGE_RETURNED`
+
+## 0.7. Quyết định bổ sung (chủ dự án chốt 2026-12-25 — ưu tiên hơn mọi mục khác nếu mâu thuẫn)
+1. **Giới hạn dung lượng `extension/`:** `< 200KB` (trước đây 100KB). Không nén/rút gọn code chỉ để giảm dung lượng.
+2. **`maxRetries = 3`** nghĩa là 1 lần đầu + 3 lần retry (backoff 3s/6s/12s), lỗi thứ 4 → `error_final`.
+3. **`E_NO_IMAGE_RETURNED`:** retry tối đa **1 lần** (và không vượt `maxRetries`), sau đó `error_final`.
+4. **`E_DOWNLOAD_FAIL`:** chỉ tải lại chính ảnh đã có, tối đa 2 lần tải lại; vẫn lỗi → `error_final` ngay. **Không gửi lại prompt.**
+5. **Stop:** prompt đang chạy về `pending`, `retryCount` giữ nguyên. Lần Run sau chạy các prompt `pending` và `error`, bỏ qua `done` và `error_final`.
+6. **`renameFile = false`:** tên file là `001.png`, `002.png`... theo `index`.
+7. **Ticket tải:** khi khớp thì đánh dấu `consumed: true` + `downloadId`, giữ tới khi `onChanged` báo `complete`/`interrupted` mới xóa. Ticket có thêm `ownerTabId` để gửi `DOWNLOAD_RESULT`.
+8. **Quyền ghi:** `content.js` tự ghi `runtime.isRunning` và `runtime.ownerTabId` khi nhận `START_QUEUE`; `popup.js` không ghi `runtime`. `content.js` là nơi ghi `logs`; `popup.js` chỉ được xóa `logs`.
+9. **Nhập liệu:** Popup có nút "Thêm vào hàng đợi"; file `.txt` được đổ vào ô nhập để xem lại trước. Không hiện tùy chọn chất lượng ảnh ở v0.1.
 
 ---
 
@@ -211,7 +222,7 @@ gemini-extension/
 | F7.06 | Không retry khi hết quota | Must |
 
 ## 4. NFR & ƯU TIÊN
-- **NFR:** Xử lý 50 prompt không treo; không crash khi DOM đổi; UI tiếng Việt dễ hiểu; selector gói gọn trong 1 file `extension/selectors.js`; tổng dung lượng thư mục `extension/` **< 100KB** (không thư viện ngoài); lưu vài trăm–1000 prompt không tràn `chrome.storage.local`.
+- **NFR:** Xử lý 50 prompt không treo; không crash khi DOM đổi; UI tiếng Việt dễ hiểu; selector gói gọn trong 1 file `extension/selectors.js`; tổng dung lượng thư mục `extension/` **< 200KB** (không thư viện ngoài); lưu vài trăm–1000 prompt không tràn `chrome.storage.local`.
 - **MoSCoW:**
   - **Must:** F1.01–03, F1.05, F2.01/03–06, F3.01–12, F4.01/02/08, F5.01, F6, F7.
   - **Should:** F1.04/06–08, F2.02, F4.03–07, F5.02–04.
@@ -285,7 +296,7 @@ IDLE -> NAVIGATING_NEW_CHAT -> INPUT_READY -> SUBMITTED -> DOWNLOADING -> DOWNLO
 - Chạy ≥ 5 prompt OK trên Gemini thật sau khi điền selector đã kiểm chứng.
 - Tải đúng thư mục `Downloads/gemini-auto/` và đúng tên file (kể cả tiếng Việt có dấu và hậu tố `-1`, `-2` theo BR-10).
 - Sửa selector chỉ trong `extension/selectors.js`.
-- Source pass toàn bộ Self-Audit (không `eval`, không `new Function`, không `debugger`, không `alarms`, không ES module trong `extension/`, không domain lạ, không bundler/framework, `< 100KB`).
+- Source pass toàn bộ Self-Audit (không `eval`, không `new Function`, không `debugger`, không `alarms`, không ES module trong `extension/`, không domain lạ, không bundler/framework, `< 200KB`).
 - Retry/backoff/delay đúng; phát hiện quota đúng; phát hiện trả text không ảnh đúng; Stop < 1s; đóng tab giữa chừng dừng đúng BR-14; reload trang giữa chừng không double-send và không double-download.
 
 ---
@@ -815,7 +826,7 @@ Cơ chế **Dual-Store Ticket (`ramTickets` + `pendingTickets` trong `chrome.sto
 ### 13.1. Security Audit (Chạy tự động qua Self-Audit Script ở `AGENT-BRIEF.md`)
 - `extension/manifest.json` chỉ có `["storage", "downloads"]` và `["https://gemini.google.com/*"]`.
 - `extension/*.js` không có `export`/`import` ES Module, không có `eval(`, `new Function(`, `chrome.debugger`, `chrome.alarms`, không có `onDeterminingFilename.addListener(async`.
-- Không có `package.json`, `node_modules`, bundler, TS, framework; tổng dung lượng `extension/` < 100KB.
+- Không có `package.json`, `node_modules`, bundler, TS, framework; tổng dung lượng `extension/` < 200KB.
 - DevTools Network khi chạy extension không có request tới domain lạ ngoài hệ sinh thái Google/Gemini.
 
 ### 13.2. Lớp A — Unit Tests: `node tests/run-unit-tests.mjs` (thuần Node `node:assert/strict`, không npm)
