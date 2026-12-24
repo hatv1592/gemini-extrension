@@ -6,8 +6,92 @@
   <link rel="stylesheet" href="popup.css">
 </head>
 <body>
-  <!-- P1 stub — P5 sẽ triển khai đầy đủ -->
-  <p>Gemini Auto Image</p>
+  <nav class="tabs">
+    <button type="button" class="tab active" data-tab="control">Điều khiển</button>
+    <button type="button" class="tab" data-tab="settings">Cài đặt</button>
+    <button type="button" class="tab" data-tab="logs">Nhật ký</button>
+  </nav>
+
+  <div id="banner" class="banner">Đang tải…</div>
+  <div id="notice" class="notice" role="status" hidden></div>
+
+  <section id="tab-control" class="panel">
+    <label for="prompts">Prompt (mỗi prompt cách nhau một dòng trống)</label>
+    <textarea id="prompts" rows="6" placeholder="Một ngôi nhà gỗ trong tuyết&#10;&#10;Một chú mèo đội mũ phù thủy"></textarea>
+    <div class="row">
+      <button type="button" id="pickFile">Chọn file .txt</button>
+      <input type="file" id="file" accept=".txt,text/plain" hidden>
+      <button type="button" id="add" class="primary">Thêm vào hàng đợi</button>
+    </div>
+
+    <div class="row">
+      <button type="button" id="run" class="primary">Chạy</button>
+      <button type="button" id="stop" class="danger">Dừng</button>
+      <button type="button" id="clear">Xóa hàng đợi</button>
+      <button type="button" id="check">Kiểm tra kết nối</button>
+    </div>
+    <div id="confirmClear" class="confirm" hidden>
+      <span>Xóa toàn bộ hàng đợi?</span>
+      <button type="button" id="clearYes" class="danger">Xóa</button>
+      <button type="button" id="clearNo">Hủy</button>
+    </div>
+
+    <ol id="queue" class="list"></ol>
+    <p id="queueEmpty" class="empty">Hàng đợi đang trống.</p>
+  </section>
+
+  <section id="tab-settings" class="panel" hidden>
+    <p id="settingsLock" class="hint" hidden>Đang chạy nên không sửa được cài đặt.</p>
+    <form id="settingsForm" novalidate>
+      <fieldset id="settingsFields">
+        <label>Nghỉ giữa các prompt, ít nhất (giây)
+          <input type="number" id="delayMinSec" min="0" step="1">
+        </label>
+        <label>Nghỉ giữa các prompt, nhiều nhất (giây)
+          <input type="number" id="delayMaxSec" min="0" step="1">
+        </label>
+        <label>Số lần thử lại khi lỗi (1–10)
+          <input type="number" id="maxRetries" min="1" max="10" step="1">
+        </label>
+        <label>Cuộc trò chuyện
+          <select id="chatMode">
+            <option value="new_chat">Mở chat mới cho mỗi prompt</option>
+            <option value="current_chat">Dùng chat hiện tại</option>
+          </select>
+        </label>
+        <label>Tỷ lệ khung hình
+          <select id="aspectRatio">
+            <option value="auto">Tự động</option>
+            <option value="1:1">1:1 (vuông)</option>
+            <option value="16:9">16:9 (ngang)</option>
+            <option value="9:16">9:16 (dọc)</option>
+            <option value="4:3">4:3</option>
+            <option value="3:4">3:4</option>
+          </select>
+        </label>
+        <label>Thư mục lưu (trong Downloads)
+          <input type="text" id="saveFolder" spellcheck="false">
+        </label>
+        <label class="check">
+          <input type="checkbox" id="renameFile"> Đặt tên file theo prompt
+        </label>
+        <div class="row">
+          <button type="submit" class="primary">Lưu</button>
+          <button type="button" id="reset">Đặt lại mặc định</button>
+        </div>
+      </fieldset>
+    </form>
+  </section>
+
+  <section id="tab-logs" class="panel" hidden>
+    <div class="row">
+      <button type="button" id="copyLogs">Sao chép</button>
+      <button type="button" id="clearLogs">Xóa nhật ký</button>
+    </div>
+    <div id="logs" class="list logs"></div>
+    <p id="logsEmpty" class="empty">Chưa có nhật ký.</p>
+  </section>
+
   <script src="utils.js"></script>
   <script src="popup.js"></script>
 </body>

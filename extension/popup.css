@@ -1,1 +1,41 @@
-/* P1 stub — P5 sẽ triển khai đầy đủ (3 tab UI tiếng Việt). */
+* { box-sizing: border-box; }
+[hidden] { display: none !important; }
+body { width: 400px; margin: 0; padding: 0 12px 12px; font: 13px/1.4 system-ui, "Segoe UI", sans-serif; color: #1f2328; background: #fff; }
+
+.tabs { display: flex; gap: 4px; margin: 0 -12px 8px; padding: 6px 12px 0; border-bottom: 1px solid #d0d7de; }
+.tab { border: 0; border-bottom: 2px solid transparent; border-radius: 0; background: none; padding: 6px 10px; }
+.tab.active { border-bottom-color: #1a73e8; font-weight: 600; }
+
+button { font: inherit; padding: 5px 10px; border: 1px solid #d0d7de; border-radius: 6px; background: #f6f8fa; color: inherit; cursor: pointer; }
+button:disabled { opacity: .45; cursor: default; }
+button.primary { background: #1a73e8; border-color: #1a73e8; color: #fff; }
+button.danger { background: #c5221f; border-color: #c5221f; color: #fff; }
+.row { display: flex; flex-wrap: wrap; gap: 6px; margin: 8px 0; }
+
+textarea, input[type="text"], input[type="number"], select { width: 100%; font: inherit; padding: 5px 8px; border: 1px solid #d0d7de; border-radius: 6px; }
+textarea { resize: vertical; margin-top: 4px; }
+fieldset { border: 0; margin: 0; padding: 0; min-width: 0; }
+fieldset label { display: block; margin-bottom: 8px; }
+fieldset label.check { display: flex; align-items: center; gap: 6px; }
+
+.banner { padding: 8px; border-radius: 6px; background: #f6f8fa; margin-bottom: 8px; }
+.banner.running { background: #e8f0fe; }
+.notice { padding: 8px; border-radius: 6px; margin-bottom: 8px; white-space: pre-line; background: #e6f4ea; }
+.notice.error { background: #fce8e6; color: #a50e0e; }
+.confirm { display: flex; align-items: center; gap: 6px; margin-bottom: 8px; }
+.hint, .empty { color: #656d76; }
+.empty { text-align: center; }
+
+.list { max-height: 220px; overflow-y: auto; margin: 0; padding: 0; list-style: none; }
+.list li { padding: 5px 0; border-top: 1px solid #eaeef2; overflow-wrap: anywhere; }
+.badge { display: inline-block; margin: 0 6px; padding: 0 6px; border-radius: 8px; background: #eaeef2; font-size: 11px; }
+.badge.running { background: #d2e3fc; }
+.badge.done { background: #ceead6; }
+.badge.error { background: #feefc3; }
+.badge.error_final { background: #fad2cf; }
+.reason { color: #a50e0e; font-size: 12px; }
+
+.logs { max-height: 380px; font: 12px/1.4 Consolas, monospace; }
+.logs div { padding: 2px 0; overflow-wrap: anywhere; }
+.logs .warn { color: #8a5a00; }
+.logs .error { color: #a50e0e; }
