@@ -1,8 +1,8 @@
 // extension/content.js — Classic Script (content script) — P4a: vòng lặp chính.
 // Phạm vi: PING_GEMINI_TAB / HEALTH_CHECK / START_QUEUE / STOP_QUEUE, health check trước khi chạy,
-// vòng lặp tuần tự (New Chat, điền prompt, gửi, theo dõi DOM, tải ảnh Bậc 1/2, delay, retry/backoff),
+// vòng lặp tuần tự (New Chat, điền prompt, gửi, theo dõi DOM, tải ảnh 4 bậc, delay, retry/backoff),
 // Stop < 1s, single-writer qua một chuỗi ghi tuần tự duy nhất, logs tối đa 500.
-// Chưa làm (phase sau): khôi phục sau reload, stale lock, seenImageSignatures (P4c); Bậc 3/4 (P4b); popup (P5).
+// Chưa làm (phase sau): khôi phục sau reload, stale lock, seenImageSignatures (P4c); popup (P5).
 (function () {
   'use strict';
 
@@ -20,6 +20,11 @@
   const MAX_HARD_BYTES = 15 * 1024 * 1024;
   const MAX_LOGS = 500;
   const DOWNLOAD_RETRIES = 2; // tải lại chính ảnh đó tối đa 2 lần (Mục 0.7)
+  const DOWNLOAD_TIMEOUT_MS = 120000; // trần cho mọi lần chờ tải; quá hạn thì không tải lại
+  const TICKET_WAIT_MS = 20500; // TTL ticket 20s của background + biên an toàn
+  const RESULT_GRACE_MS = 500;
+  const MENU_WAIT_MS = 800;
+  const MENU_SEL = '.cdk-overlay-container [role="menu"]';
 
   const U = globalThis.GeminiUtils || null;
   const S = globalThis.GeminiSelectors || null;
@@ -36,6 +41,8 @@
   let stopReason = null;
   let waiters = [];
   let fetchAbort = null;
+  let tokenSeq = 0;
+  const resultWaiters = new Map(); // token ticket -> resolve(DOWNLOAD_RESULT)
 
   // ---------- Tiện ích chung ----------
   function errText(err) {
@@ -508,7 +515,7 @@
     })();
   }
 
-  // ---------- Tải ảnh: chỉ Bậc 1 và Bậc 2 trong MỘT hàm saveVisual ----------
+  // ---------- Tải ảnh 4 bậc, điều phối trong saveVisual ----------
   function sendRuntimeMessage(msg) {
     return new Promise(function (resolve, reject) {
       try {
@@ -563,22 +570,46 @@
       }
     });
   }
+  // Chờ promise có giới hạn thời gian, Stop đánh thức ngay. -> {value} | {error} | {timedOut} | {aborted}
+  function waitBounded(token, promise, ms) {
+    return new Promise(function (resolve) {
+      let done = false;
+      let timer = null;
+      const onStop = function () { finish({ aborted: true }); };
+      function finish(out) {
+        if (done) return;
+        done = true;
+        clearTimeout(timer);
+        const i = waiters.indexOf(onStop);
+        if (i !== -1) waiters.splice(i, 1);
+        resolve(out);
+      }
+      promise.then(function (v) { finish({ value: v }); }, function (e) { finish({ error: e }); });
+      if (!alive(token)) { finish({ aborted: true }); return; }
+      timer = setTimeout(function () { finish({ timedOut: true }); }, Math.max(0, ms));
+      waiters.push(onStop);
+    });
+  }
+  function timeoutResult() {
+    return { timedOut: true, error: 'Quá ' + DOWNLOAD_TIMEOUT_MS + 'ms chưa có kết quả tải' };
+  }
+  function toDownloadResult(res) {
+    if (res && res.ok === true) {
+      return { ok: true, finalFilename: res.finalFilename || null, deduplicated: res.deduplicated === true };
+    }
+    return { ok: false, error: res && (res.error || res.errorCode) ? String(res.error || res.errorCode) : 'Tải ảnh thất bại' };
+  }
   // Tải lại chính URL/dataURL đó tối đa 2 lần nếu background báo lỗi; không gửi lại prompt.
   async function downloadWithRetry(url, common, token) {
     let lastErr = '';
     for (let attempt = 0; attempt <= DOWNLOAD_RETRIES; attempt++) {
       if (!alive(token)) return { aborted: true };
-      let res = null;
-      try {
-        res = await sendRuntimeMessage(Object.assign({ type: 'DOWNLOAD_IMAGE', url: url }, common));
-      } catch (e) {
-        res = { ok: false, error: errText(e) };
-      }
-      if (!alive(token)) return { aborted: true };
-      if (res && res.ok === true) {
-        return { ok: true, finalFilename: res.finalFilename || null, deduplicated: res.deduplicated === true };
-      }
-      lastErr = res && (res.error || res.errorCode) ? String(res.error || res.errorCode) : 'DOWNLOAD_IMAGE thất bại';
+      const w = await waitBounded(token, sendRuntimeMessage(Object.assign({ type: 'DOWNLOAD_IMAGE', url: url }, common)), DOWNLOAD_TIMEOUT_MS);
+      if (w.aborted || !alive(token)) return { aborted: true };
+      if (w.timedOut) return { ok: false, errorCode: 'E_DOWNLOAD_FAIL', errorMessage: timeoutResult().error };
+      const res = toDownloadResult(w.error ? { ok: false, error: errText(w.error) } : w.value);
+      if (res.ok) return res;
+      lastErr = res.error;
       await commit(token, function () {
         return { log: { level: 'warn', message: 'Tải ảnh lỗi lần ' + (attempt + 1) + '/' + (DOWNLOAD_RETRIES + 1) + ': ' + lastErr } };
       });
@@ -586,6 +617,150 @@
       if (attempt < DOWNLOAD_RETRIES) await sleep(300, token);
     }
     return { ok: false, errorCode: 'E_DOWNLOAD_FAIL', errorMessage: lastErr };
+  }
+  // ---------- Bậc 3 / Bậc 4 ----------
+  async function downloadNote(token, message) {
+    await commit(token, function (state) {
+      state.runtime.lastActionAt = Date.now();
+      return { log: { level: 'warn', message: message } };
+    });
+  }
+  function newDownloadToken(common) {
+    return ('gai_' + common.attemptKey + '_' + Date.now() + '_' + (++tokenSeq)).replace(/[^a-zA-Z0-9_-]/g, '_');
+  }
+  // Xin ticket; phải có phản hồi ok rồi mới được click. -> {ready} | kết quả cuối (dedup/lỗi/...)
+  async function requestTicket(type, dlToken, common, token) {
+    const w = await waitBounded(token, sendRuntimeMessage(Object.assign({ type: type, token: dlToken }, common)), DOWNLOAD_TIMEOUT_MS);
+    if (w.aborted || !alive(token)) return { aborted: true };
+    if (w.timedOut) return timeoutResult();
+    const res = w.error ? { ok: false, error: errText(w.error) } : w.value;
+    if (res && res.ok === true && res.deduplicated !== true) return { ready: true };
+    return toDownloadResult(res);
+  }
+  async function ticketConsumed(dlToken) {
+    try {
+      const d = await chrome.storage.local.get('pendingTickets');
+      const list = d && Array.isArray(d.pendingTickets) ? d.pendingTickets : [];
+      return list.some(function (t) { return t && t.token === dlToken && t.consumed === true; });
+    } catch (e) {
+      return true; // không đọc được: coi như đang tải để không tải lần hai
+    }
+  }
+  // Đăng ký chờ DOWNLOAD_RESULT TRƯỚC khi click. Hết TTL mà ticket chưa consumed thì ticket đã vô hiệu.
+  async function clickAndWait(dlToken, click, token) {
+    ensureAlive(token);
+    const arrived = new Promise(function (resolve) { resultWaiters.set(dlToken, resolve); });
+    const t0 = Date.now();
+    try {
+      try { click(); } catch (e) { /* ticket vẫn còn hiệu lực: chờ hết hạn như khi không có phản hồi */ }
+      let w = await waitBounded(token, arrived, TICKET_WAIT_MS);
+      if (w.timedOut) {
+        const consumed = await ticketConsumed(dlToken);
+        w = await waitBounded(token, arrived, consumed ? DOWNLOAD_TIMEOUT_MS - (Date.now() - t0) : RESULT_GRACE_MS);
+        if (w.timedOut) {
+          return consumed ? timeoutResult() : { ok: false, error: 'Lượt tải không bắt đầu trong thời hạn ticket' };
+        }
+      }
+      if (w.aborted) return { aborted: true };
+      return toDownloadResult(w.value);
+    } finally {
+      resultWaiters.delete(dlToken);
+    }
+  }
+  function closeOverflowMenu() {
+    if (!S.queryAllDeep(MENU_SEL, document).length) return false;
+    const init = { key: 'Escape', code: 'Escape', keyCode: 27, which: 27, bubbles: true, cancelable: true };
+    (document.activeElement || document.body).dispatchEvent(new KeyboardEvent('keydown', init));
+    if (S.queryAllDeep(MENU_SEL, document).length) {
+      const backdrops = S.queryAllDeep('.cdk-overlay-backdrop', document);
+      if (backdrops.length) backdrops[backdrops.length - 1].click();
+    }
+    return true;
+  }
+  // Menu mở trễ (Stop ngay sau khi bấm nút 3 chấm): canh thêm một lúc để đóng.
+  function closeLateMenu() {
+    const t0 = Date.now();
+    const timer = setInterval(function () {
+      if (closeOverflowMenu() || Date.now() - t0 >= MENU_WAIT_MS * 2) clearInterval(timer);
+    }, 50);
+  }
+  async function clickNative(el, common, token) {
+    const dlToken = newDownloadToken(common);
+    const req = await requestTicket('EXPECT_NATIVE_DOWNLOAD', dlToken, common, token);
+    if (!req.ready) return req;
+    return await clickAndWait(dlToken, function () {
+      if (el.isConnected) el.click();
+      closeOverflowMenu();
+    }, token);
+  }
+  // Bậc 3: nút Download gốc, hoặc mục tải trong menu 3 chấm. unavailable = không có gì để bấm.
+  async function nativeDownload(common, token) {
+    ensureAlive(token);
+    const direct = S.findLogicalElement('downloadButton').el;
+    if (direct) return await clickNative(direct, common, token);
+    const more = S.findLogicalElement('imageOverflowMenuButton').el;
+    const none = { ok: false, unavailable: true, error: 'Không có nút/mục Download gốc' };
+    if (!more) return none;
+    let item = null;
+    try {
+      more.click();
+      item = await waitFor(token, function () { return S.findLogicalElement('cdkMenuDownloadItem').el; }, MENU_WAIT_MS, 50);
+      if (!item) return none;
+      return await clickNative(item, common, token);
+    } finally {
+      if (!closeOverflowMenu() && !item) closeLateMenu();
+    }
+  }
+  // Bậc 4: <a download={token}> trên blob URL do content.js quản lý.
+  async function anchorDownload(blob, common, token) {
+    const dlToken = newDownloadToken(common);
+    const req = await requestTicket('PREPARE_BLOB_DOWNLOAD', dlToken, common, token);
+    if (!req.ready) return req;
+    ensureAlive(token);
+    const url = URL.createObjectURL(blob);
+    let res = null;
+    try {
+      res = await clickAndWait(dlToken, function () {
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = dlToken;
+        a.style.display = 'none';
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+      }, token);
+      return res;
+    } finally {
+      // Stop hoặc quá 120s: lượt tải có thể còn đang đọc blob, thu hồi trễ.
+      if (res && !res.aborted && !res.timedOut) URL.revokeObjectURL(url);
+      else setTimeout(function () { URL.revokeObjectURL(url); }, DOWNLOAD_TIMEOUT_MS);
+    }
+  }
+  // Bậc 3 rồi Bậc 4 (khi có Blob). Tổng số lượt đã thử không quá 1 + DOWNLOAD_RETRIES.
+  async function saveLarge(blob, common, token) {
+    let res = await nativeDownload(common, token);
+    if (res.ok || res.aborted) return res;
+    let tries = res.unavailable ? 0 : 1;
+    await downloadNote(token, 'Bậc 3 không tải được: ' + res.error + (blob && !res.timedOut ? ' → Bậc 4' : ''));
+    while (blob && !res.timedOut && tries <= DOWNLOAD_RETRIES) {
+      res = await anchorDownload(blob, common, token);
+      tries++;
+      if (res.ok || res.aborted) return res;
+      await downloadNote(token, 'Bậc 4 lỗi (lượt ' + tries + '/' + (DOWNLOAD_RETRIES + 1) + '): ' + res.error);
+      if (!res.timedOut && tries <= DOWNLOAD_RETRIES) await sleep(300, token);
+    }
+    return { ok: false, errorCode: 'E_DOWNLOAD_FAIL', errorMessage: res.error };
+  }
+  // Giữ Blob vào RAM ngay khi ảnh sẵn sàng (SPA sẽ revoke blob: khi New Chat).
+  async function acquireAsset(visual, token) {
+    if ((visual.type === 'img' || visual.type === 'css-bg') && /^blob:/i.test(String(visual.src || ''))) {
+      const w = await waitBounded(token, fetchBlobNow(String(visual.src), token), DOWNLOAD_TIMEOUT_MS);
+      if (w.aborted) return { aborted: true };
+      if (w.timedOut) return { error: 'Quá ' + DOWNLOAD_TIMEOUT_MS + 'ms chưa đọc xong Blob' };
+      return w.error ? { error: errText(w.error) } : w.value;
+    }
+    if (visual.type === 'canvas') return await canvasToBlob(visual.el);
+    return {};
   }
   async function saveVisual(visual, ctx) {
     const token = ctx.token;
@@ -599,8 +774,9 @@
       saveFolder: settings.saveFolder || 'gemini-auto',
       renameFile: settings.renameFile !== false
     };
-    const fail = async function (message, logNote) {
-      const full = '[E_DOWNLOAD_FAIL] ' + message + (logNote ? ' — ' + logNote : '') + ' (prompt #' + item.index + ')';
+    const asset = ctx.asset || {};
+    const fail = async function (message) {
+      const full = '[E_DOWNLOAD_FAIL] ' + message + ' (prompt #' + item.index + ')';
       await commit(token, function () { return { log: { level: 'error', message: full } }; });
       return { ok: false, errorCode: 'E_DOWNLOAD_FAIL', errorMessage: message };
     };
@@ -615,44 +791,22 @@
           // Bậc 1: URL https://*.googleusercontent.com
           return await downloadWithRetry(src, common, token);
         }
-        if (/^blob:/i.test(src)) {
-          // Bậc 2: fetch blob NGAY khi ảnh sẵn sàng (SPA sẽ revoke blob khi New Chat)
-          const fetched = await fetchBlobNow(src, token);
-          if (fetched.aborted) return { aborted: true };
-          if (!fetched.blob) return await fail('Không đọc được Blob từ ' + src.slice(0, 60) + ': ' + fetched.error);
-          const size = fetched.blob.size;
-          if (size > MAX_HARD_BYTES) return await fail('Image size exceeds 15MB safety limit (' + size + ' bytes)');
-          if (size > MAX_DATA_URL_BYTES) {
-            return await fail('Ảnh blob ' + size + ' bytes > 1.4MB: cần Bậc 3/4', 'blob lớn thuộc Bậc 3/4 (P4b chưa triển khai)');
-          }
-          const dataUrl = await blobToDataUrl(fetched.blob);
-          if (!alive(token)) return { aborted: true };
-          if (!dataUrl) return await fail('Không chuyển được Blob sang dataURL');
-          return await downloadWithRetry(dataUrl, common, token);
-        }
-        return await fail('Nguồn ảnh không hỗ trợ: ' + src.slice(0, 80), 'cần Bậc 3/4');
+        if (!/^blob:/i.test(src)) return await fail('Nguồn ảnh không hỗ trợ: ' + src.slice(0, 80));
       }
-      if (visual.type === 'canvas') {
-        const conv = await canvasToBlob(visual.el);
+      if (asset.error && !asset.blob) await downloadNote(token, 'Không đọc được dữ liệu ảnh (' + asset.error + ') → Bậc 3');
+      const blob = asset.blob || null;
+      if (blob && blob.size > MAX_HARD_BYTES) return await fail('Image size exceeds 15MB safety limit (' + blob.size + ' bytes)');
+      if (blob && blob.size <= MAX_DATA_URL_BYTES) {
+        // Bậc 2
+        const dataUrl = await blobToDataUrl(blob);
         if (!alive(token)) return { aborted: true };
-        if (conv.tainted || !conv.blob) {
-          return await fail('Canvas không đọc được (' + (conv.error || 'tainted') + ')', 'canvas tainted thuộc Bậc 3 (P4b chưa triển khai)');
-        }
-        const size = conv.blob.size;
-        if (size > MAX_HARD_BYTES) return await fail('Image size exceeds 15MB safety limit (' + size + ' bytes)');
-        if (size > MAX_DATA_URL_BYTES) {
-          return await fail('Ảnh canvas ' + size + ' bytes > 1.4MB: cần Bậc 3/4', 'blob lớn thuộc Bậc 3/4 (P4b chưa triển khai)');
-        }
-        const dataUrl = await blobToDataUrl(conv.blob);
-        if (!alive(token)) return { aborted: true };
-        if (!dataUrl) return await fail('Không chuyển được Blob canvas sang dataURL');
+        if (!dataUrl) return await fail('Không chuyển được Blob sang dataURL');
         return await downloadWithRetry(dataUrl, common, token);
       }
-      if (visual.type === 'canvas-tainted') {
-        return await fail('Canvas bị tainted (SecurityError)', 'tainted canvas thuộc Bậc 3 (P4b chưa triển khai)');
-      }
-      // native-download-only → Bậc 3/4
-      return await fail('Chỉ thấy khối media + nút Download gốc / overflow menu', 'native-download-only thuộc Bậc 3/4 (P4b chưa triển khai)');
+      // Blob lớn, Blob/canvas không đọc được, native-download-only → Bậc 3/4
+      const res = await saveLarge(blob, common, token);
+      if (res.ok || res.aborted) return res;
+      return await fail(res.errorMessage);
     } catch (e) {
       if (isAbortErr(e) || !alive(token)) return { aborted: true };
       return await fail(errText(e));
@@ -734,14 +888,16 @@
         return await settleError(token, itemId, mon.code, mon.message, settings);
       }
 
-      // 6) DOWNLOADING → saveVisual
+      // 6) Giữ Blob trước mọi thao tác khác, rồi DOWNLOADING → saveVisual
+      const asset = await acquireAsset(mon.visual, token);
+      if (asset.aborted || !alive(token)) return 'stopped';
       await commit(token, function (state) {
         patchItem(state.queue, itemId, function (cur) { return Object.assign({}, cur, { phase: 'DOWNLOADING' }); });
         state.runtime.lastActionAt = Date.now();
         return { log: { level: 'info', message: 'Đã thấy ảnh (' + mon.visual.type + '), bắt đầu tải cho prompt #' + item.index } };
       });
       ensureAlive(token);
-      const saved = await saveVisual(mon.visual, { token: token, item: item, attemptKey: attemptKey, settings: settings });
+      const saved = await saveVisual(mon.visual, { token: token, item: item, attemptKey: attemptKey, settings: settings, asset: asset });
       if (saved.aborted || !alive(token)) return 'stopped';
       if (saved.ok) {
         const doneRes = await commit(token, function (state) {
@@ -966,6 +1122,11 @@
         case 'STOP_QUEUE': {
           requestStop('E_USER_STOPPED');
           respond({ type: 'STATUS_RESPONSE', ok: true, isRunning: loopActive, missingKeys: [], errorCode: null, message: 'Đã yêu cầu dừng (< 1s)' });
+          return false;
+        }
+        case 'DOWNLOAD_RESULT': {
+          const resolve = resultWaiters.get(msg.token);
+          if (resolve) resolve(msg);
           return false;
         }
         default:
